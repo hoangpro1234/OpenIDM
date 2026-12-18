@@ -140,6 +140,15 @@ export function OptionsModal({ settings, onClose, onSave }: Props) {
           <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, cursor: "pointer" }}>
             <input
               type="checkbox"
+              checked={form.organize_by_category}
+              onChange={(e) => setForm({ ...form, organize_by_category: e.target.checked })}
+            />
+            Automatically organize downloads into category folders (Video, Programs, Music, ...)
+          </label>
+
+          <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, cursor: "pointer" }}>
+            <input
+              type="checkbox"
               checked={form.launch_on_startup}
               onChange={(e) => setForm({ ...form, launch_on_startup: e.target.checked })}
             />

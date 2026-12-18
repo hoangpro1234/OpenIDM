@@ -55,6 +55,7 @@ export interface AppSettings {
   minimize_to_tray_on_close: boolean;
   auto_check_updates: boolean;
   update_repo: string;
+  organize_by_category: boolean;
 }
 
 export interface UpdateInfo {
@@ -90,6 +91,45 @@ export interface MediaProbeResult {
   duration: number | null;
   thumbnail: string | null;
   formats: MediaFormatOption[];
+}
+
+export function categoryFolderName(cat: Category): string | null {
+  switch (cat) {
+    case "compressed":
+      return "Compressed";
+    case "documents":
+      return "Documents";
+    case "music":
+      return "Music";
+    case "programs":
+      return "Programs";
+    case "video":
+      return "Video";
+    default:
+      return null;
+  }
+}
+
+export function detectCategoryFromName(nameOrUrl: string): Category {
+  const clean = nameOrUrl.trim().split("?")[0].split("#")[0];
+  const dotIdx = clean.lastIndexOf(".");
+  const ext = dotIdx >= 0 ? clean.slice(dotIdx + 1).toLowerCase() : "";
+  if (["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso", "cab"].includes(ext)) {
+    return "compressed";
+  }
+  if (["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "md", "epub", "rtf"].includes(ext)) {
+    return "documents";
+  }
+  if (["mp3", "flac", "wav", "aac", "ogg", "m4a", "wma", "opus"].includes(ext)) {
+    return "music";
+  }
+  if (["exe", "msi", "msix", "apk", "dmg", "deb", "rpm", "appimage", "bat"].includes(ext)) {
+    return "programs";
+  }
+  if (["mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "m3u8", "ts"].includes(ext)) {
+    return "video";
+  }
+  return "general";
 }
 
 export function isMediaUrl(url: string): boolean {

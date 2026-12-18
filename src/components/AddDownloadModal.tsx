@@ -4,10 +4,13 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { X, FolderOpen, Search, Zap, Film } from "lucide-react";
 import {
   AppSettings,
+  Category,
   DownloadItem,
   MediaFormatOption,
   MediaProbeResult,
   UrlProbeResult,
+  categoryFolderName,
+  detectCategoryFromName,
   formatBytes,
   isMediaUrl,
 } from "../types";
@@ -32,6 +35,7 @@ export function AddDownloadModal({ settings, initialUrl = "", onClose, onAdded }
   const [url, setUrl] = useState(initialUrl);
   const [filename, setFilename] = useState("");
   const [saveDir, setSaveDir] = useState(settings.default_save_dir);
+  const [customDirChosen, setCustomDirChosen] = useState(false);
   const [threads, setThreads] = useState(settings.default_threads);
   const [probe, setProbe] = useState<UrlProbeResult | null>(null);
   const [mediaProbe, setMediaProbe] = useState<MediaProbeResult | null>(null);
@@ -39,6 +43,39 @@ export function AddDownloadModal({ settings, initialUrl = "", onClose, onAdded }
   const [probing, setProbing] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const isMedia = Boolean(mediaProbe) || isMediaUrl(url);
+
+  useEffect(() => {
+    if (customDirChosen) return;
+    const base = settings.default_save_dir.replace(/[\\/]+$/, "");
+    if (!base) return;
+    if (!settings.organize_by_category) {
+      setSaveDir(base);
+      return;
+    }
+    let cat: Category;
+    if (isMedia) {
+      const availableFormats = mediaProbe?.formats ?? FALLBACK_MEDIA_FORMATS;
+      const fmt = availableFormats.find((f) => f.format_id === selectedFormatId);
+      const audioOnly = fmt?.is_audio_only ?? selectedFormatId === AUDIO_MEDIA_SELECTOR;
+      cat = audioOnly ? "music" : "video";
+    } else {
+      cat = probe?.category ?? detectCategoryFromName(filename || url);
+    }
+    const sub = categoryFolderName(cat);
+    setSaveDir(sub ? `${base}\\${sub}` : base);
+  }, [
+    customDirChosen,
+    isMedia,
+    selectedFormatId,
+    mediaProbe,
+    probe,
+    filename,
+    url,
+    settings.default_save_dir,
+    settings.organize_by_category,
+  ]);
 
   useEffect(() => {
     if (initialUrl) {
@@ -84,6 +121,7 @@ export function AddDownloadModal({ settings, initialUrl = "", onClose, onAdded }
       defaultPath: saveDir,
     });
     if (typeof selected === "string") {
+      setCustomDirChosen(true);
       setSaveDir(selected);
     }
   }
@@ -126,8 +164,6 @@ export function AddDownloadModal({ settings, initialUrl = "", onClose, onAdded }
       setSubmitting(false);
     }
   }
-
-  const isMedia = Boolean(mediaProbe) || isMediaUrl(url);
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -234,7 +270,10 @@ export function AddDownloadModal({ settings, initialUrl = "", onClose, onAdded }
               <input
                 type="text"
                 value={saveDir}
-                onChange={(e) => setSaveDir(e.target.value)}
+                onChange={(e) => {
+                  setCustomDirChosen(true);
+                  setSaveDir(e.target.value);
+                }}
               />
               <button className="btn" onClick={handleBrowseDir}>
                 <FolderOpen size={14} style={{ verticalAlign: "middle" }} />

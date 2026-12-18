@@ -190,6 +190,11 @@ fn quit_app(app: tauri::AppHandle) {
 }
 
 #[tauri::command]
+fn get_app_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+#[tauri::command]
 async fn open_folder(path: String) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -528,6 +533,7 @@ pub fn run() {
             check_for_updates,
             open_url,
             quit_app,
+            get_app_version,
         ])
         .run(tauri::generate_context!())
         .expect("error while running OpenIDM");

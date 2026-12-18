@@ -57,6 +57,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   minimize_to_tray_on_close: true,
   auto_check_updates: true,
   update_repo: "hoangpro1234/OpenIDM",
+  organize_by_category: true,
 };
 
 export function App() {
@@ -78,14 +79,17 @@ export function App() {
   const [showAboutModal, setShowAboutModal] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const [appVersion, setAppVersion] = useState("0.1.1");
 
   async function refreshAll(): Promise<AppSettings> {
-    const [list, cfg] = await Promise.all([
+    const [list, cfg, ver] = await Promise.all([
       invoke<DownloadItem[]>("list_downloads"),
       invoke<AppSettings>("get_settings"),
+      invoke<string>("get_app_version").catch(() => "0.1.1"),
     ]);
     setDownloads(list);
     setSettings(cfg);
+    setAppVersion(ver);
     return cfg;
   }
 
@@ -788,7 +792,7 @@ export function App() {
             </div>
             <div className="modal-body" style={{ fontSize: 13, lineHeight: 1.5 }}>
               <div>
-                <strong>OpenIDM v0.1.0</strong> — Open-Source Multi-Threaded Download Manager (Rust + Tauri)
+                <strong>OpenIDM v{appVersion}</strong> — Open-Source Multi-Threaded Download Manager (Rust + Tauri)
               </div>
               <div style={{ fontSize: 12, color: "var(--fg-muted)" }}>
                 GitHub Update Repo:{" "}

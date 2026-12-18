@@ -93,6 +93,43 @@ pub fn extract_filename(url_str: &str, content_disposition: Option<&str>) -> Str
     "download.bin".to_string()
 }
 
+fn normalize_dir_key(path: &str) -> String {
+    let trimmed = path.trim().trim_end_matches(&['\\', '/'][..]);
+    if cfg!(windows) {
+        trimmed.replace('/', "\\").to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn resolve_save_dir(
+    base_dir: &str,
+    requested_dir: Option<String>,
+    category: Category,
+    organize_by_category: bool,
+) -> String {
+    let base_trimmed = base_dir.trim();
+    let req_clean = requested_dir
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let use_base = match &req_clean {
+        None => true,
+        Some(req) => normalize_dir_key(req) == normalize_dir_key(base_trimmed),
+    };
+
+    if use_base {
+        if organize_by_category {
+            if let Some(sub) = category.folder_name() {
+                return Path::new(base_trimmed).join(sub).to_string_lossy().to_string();
+            }
+        }
+        return base_trimmed.to_string();
+    }
+
+    req_clean.unwrap_or_else(|| base_trimmed.to_string())
+}
+
 fn sanitize_filename(name: &str) -> String {
     let cleaned: String = name
         .chars()
@@ -397,10 +434,13 @@ impl DownloadManager {
             .filter(|f| !f.trim().is_empty())
             .map(|f| sanitize_filename(&f))
             .unwrap_or(probe.filename);
-        let final_dir = save_dir
-            .filter(|d| !d.trim().is_empty())
-            .unwrap_or(settings.default_save_dir);
         let category = Category::from_filename(&final_name);
+        let final_dir = resolve_save_dir(
+            &settings.default_save_dir,
+            save_dir,
+            category,
+            settings.organize_by_category,
+        );
 
         let requested_threads = threads.unwrap_or(settings.default_threads).clamp(1, 32);
         let actual_threads = if probe.supports_range {
@@ -928,9 +968,17 @@ impl DownloadManager {
         title: Option<String>,
     ) -> Result<DownloadItem> {
         let settings = self.settings.read().await.clone();
-        let final_dir = save_dir
-            .filter(|d| !d.trim().is_empty())
-            .unwrap_or(settings.default_save_dir);
+        let category = if is_audio_only {
+            Category::Music
+        } else {
+            Category::Video
+        };
+        let final_dir = resolve_save_dir(
+            &settings.default_save_dir,
+            save_dir,
+            category,
+            settings.organize_by_category,
+        );
 
         let ext = if is_audio_only { "mp3" } else { "mp4" };
         let clean_title = title.filter(|t| !t.trim().is_empty());
@@ -951,11 +999,7 @@ impl DownloadManager {
             url: url.clone(),
             filename: final_name,
             save_dir: final_dir.clone(),
-            category: if is_audio_only {
-                Category::Music
-            } else {
-                Category::Video
-            },
+            category,
             total_size: None,
             downloaded_size: 0,
             status: DownloadStatus::Downloading,
@@ -1873,6 +1917,49 @@ mod tests {
             "GPU vs TPU: Vì Sao NVIDIA Không Thể Bắt Kịp Google?"
         );
         assert_eq!(parse_ytdlp_printed_field("plain_title"), "plain_title");
+    }
+
+    #[test]
+    fn test_resolve_save_dir_by_category() {
+        let base = r"C:\Users\hoang\Downloads\OpenIDM";
+        assert_eq!(
+            resolve_save_dir(base, None, Category::Programs, true),
+            r"C:\Users\hoang\Downloads\OpenIDM\Programs"
+        );
+        assert_eq!(
+            resolve_save_dir(base, Some(format!(r"{base}\")), Category::Video, true),
+            r"C:\Users\hoang\Downloads\OpenIDM\Video"
+        );
+        assert_eq!(
+            resolve_save_dir(base, None, Category::Compressed, true),
+            r"C:\Users\hoang\Downloads\OpenIDM\Compressed"
+        );
+        assert_eq!(
+            resolve_save_dir(base, None, Category::Documents, true),
+            r"C:\Users\hoang\Downloads\OpenIDM\Documents"
+        );
+        assert_eq!(
+            resolve_save_dir(base, None, Category::Music, true),
+            r"C:\Users\hoang\Downloads\OpenIDM\Music"
+        );
+        assert_eq!(
+            resolve_save_dir(base, None, Category::General, true),
+            base
+        );
+        // Preserves already-categorized or custom folder without double-nesting
+        assert_eq!(
+            resolve_save_dir(base, Some(r"C:\Users\hoang\Downloads\OpenIDM\Video".into()), Category::Video, true),
+            r"C:\Users\hoang\Downloads\OpenIDM\Video"
+        );
+        assert_eq!(
+            resolve_save_dir(base, Some(r"D:\Custom".into()), Category::Programs, true),
+            r"D:\Custom"
+        );
+        // Disabled setting keeps base
+        assert_eq!(
+            resolve_save_dir(base, None, Category::Programs, false),
+            base
+        );
     }
 
     #[test]

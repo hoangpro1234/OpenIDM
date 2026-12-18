@@ -55,6 +55,17 @@ impl Category {
             Self::General => "general",
         }
     }
+
+    pub fn folder_name(&self) -> Option<&'static str> {
+        match self {
+            Self::Compressed => Some("Compressed"),
+            Self::Documents => Some("Documents"),
+            Self::Music => Some("Music"),
+            Self::Programs => Some("Programs"),
+            Self::Video => Some("Video"),
+            Self::General => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -124,6 +135,8 @@ pub struct AppSettings {
     pub auto_check_updates: bool,
     #[serde(default = "default_update_repo")]
     pub update_repo: String,
+    #[serde(default = "default_true")]
+    pub organize_by_category: bool,
 }
 
 impl Default for AppSettings {
@@ -142,6 +155,7 @@ impl Default for AppSettings {
             minimize_to_tray_on_close: true,
             auto_check_updates: true,
             update_repo: default_update_repo(),
+            organize_by_category: true,
         }
     }
 }
@@ -186,5 +200,6 @@ mod tests {
         assert!(parsed.minimize_to_tray_on_close);
         assert!(parsed.auto_check_updates);
         assert_eq!(parsed.update_repo, "hoangpro1234/OpenIDM");
+        assert!(parsed.organize_by_category);
     }
 }
