@@ -1,0 +1,525 @@
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+  user-select: none;
+}
+
+input,
+textarea,
+.selectable {
+  user-select: text;
+}
+
+/* =========================================================
+   THEME VARIABLES
+   ========================================================= */
+.app-shell[data-theme="classic"] {
+  --bg-app: #f0f0f0;
+  --bg-panel: #ffffff;
+  --bg-toolbar: linear-gradient(180deg, #fcfcfc 0%, #e5e8ef 100%);
+  --bg-menubar: #f5f6f7;
+  --bg-header: linear-gradient(180deg, #ffffff 0%, #e6eaf0 100%);
+  --bg-selected: #316ac5;
+  --fg-selected: #ffffff;
+  --bg-hover: #e8f1fb;
+  --fg-main: #111111;
+  --fg-muted: #555555;
+  --border-color: #b8bec8;
+  --border-light: #ffffff;
+  --accent: #0066cc;
+  --accent-hover: #0052a3;
+  --radius: 2px;
+  --font-family: "Segoe UI", Tahoma, Arial, sans-serif;
+  --row-alt: #f9fafc;
+}
+
+.app-shell[data-theme="modern-light"] {
+  --bg-app: #f3f6fb;
+  --bg-panel: #ffffff;
+  --bg-toolbar: #ffffff;
+  --bg-menubar: #f8fafc;
+  --bg-header: #f1f5f9;
+  --bg-selected: #e0edff;
+  --fg-selected: #0f3d7a;
+  --bg-hover: #f1f6fe;
+  --fg-main: #0f172a;
+  --fg-muted: #64748b;
+  --border-color: #e2e8f0;
+  --border-light: #ffffff;
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --radius: 10px;
+  --font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  --row-alt: #fafcff;
+}
+
+.app-shell[data-theme="modern-dark"] {
+  --bg-app: #0f172a;
+  --bg-panel: #1e293b;
+  --bg-toolbar: #162032;
+  --bg-menubar: #111827;
+  --bg-header: #1a2436;
+  --bg-selected: #1d4ed8;
+  --fg-selected: #ffffff;
+  --bg-hover: #263449;
+  --fg-main: #f1f5f9;
+  --fg-muted: #94a3b8;
+  --border-color: #334155;
+  --border-light: #334155;
+  --accent: #3b82f6;
+  --accent-hover: #60a5fa;
+  --radius: 10px;
+  --font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  --row-alt: #192233;
+}
+
+.app-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  background: var(--bg-app);
+  color: var(--fg-main);
+  font-family: var(--font-family);
+  font-size: 13px;
+}
+
+/* =========================================================
+   MENU BAR (Classic IDM + Modern Header)
+   ========================================================= */
+.menubar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: var(--bg-menubar);
+  border-bottom: 1px solid var(--border-color);
+  padding: 2px 10px;
+  height: 28px;
+  font-size: 12px;
+}
+
+.menubar-items {
+  display: flex;
+  gap: 2px;
+}
+
+.menu-btn {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--fg-main);
+  padding: 2px 8px;
+  cursor: pointer;
+  border-radius: 3px;
+  font-size: 12px;
+}
+
+.menu-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-color);
+}
+
+.theme-switcher {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.theme-pill {
+  border: 1px solid var(--border-color);
+  background: var(--bg-panel);
+  color: var(--fg-main);
+  padding: 2px 8px;
+  font-size: 11px;
+  cursor: pointer;
+  border-radius: 4px;
+}
+
+.theme-pill.active {
+  background: var(--accent);
+  color: #ffffff;
+  border-color: var(--accent);
+  font-weight: 600;
+}
+
+/* =========================================================
+   TOOLBAR
+   ========================================================= */
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 10px;
+  background: var(--bg-toolbar);
+  border-bottom: 1px solid var(--border-color);
+  flex-wrap: wrap;
+}
+
+.tool-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 64px;
+  padding: 5px 8px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  color: var(--fg-main);
+  cursor: pointer;
+  font-size: 11px;
+  transition: background 0.12s, border-color 0.12s;
+}
+
+.tool-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-color);
+}
+
+.tool-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.tool-sep {
+  width: 1px;
+  height: 36px;
+  background: var(--border-color);
+  margin: 0 4px;
+}
+
+.search-box {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius);
+  padding: 4px 8px;
+}
+
+.search-box input {
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--fg-main);
+  font-size: 12px;
+  width: 170px;
+}
+
+/* =========================================================
+   MAIN WORKSPACE (Sidebar + Table)
+   ========================================================= */
+.workspace {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  gap: 0;
+}
+
+.app-shell[data-theme^="modern"] .workspace {
+  padding: 10px;
+  gap: 10px;
+}
+
+.sidebar {
+  width: 215px;
+  background: var(--bg-panel);
+  border-right: 1px solid var(--border-color);
+  overflow-y: auto;
+  padding: 6px 0;
+}
+
+.app-shell[data-theme^="modern"] .sidebar {
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius);
+  padding: 8px;
+}
+
+.cat-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 12px;
+  cursor: pointer;
+  font-size: 12.5px;
+  border-radius: 4px;
+  color: var(--fg-main);
+}
+
+.cat-item:hover {
+  background: var(--bg-hover);
+}
+
+.cat-item.active {
+  background: var(--bg-selected);
+  color: var(--fg-selected);
+  font-weight: 600;
+}
+
+.cat-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cat-count {
+  font-size: 11px;
+  opacity: 0.75;
+}
+
+.cat-divider {
+  height: 1px;
+  background: var(--border-color);
+  margin: 6px 10px;
+}
+
+/* =========================================================
+   DOWNLOAD TABLE
+   ========================================================= */
+.table-pane {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-panel);
+  min-width: 0;
+  overflow: hidden;
+}
+
+.app-shell[data-theme^="modern"] .table-pane {
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius);
+}
+
+.table-scroll {
+  flex: 1;
+  overflow: auto;
+}
+
+table.dl-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+table.dl-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--bg-header);
+  color: var(--fg-main);
+  text-align: left;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border-color);
+  border-right: 1px solid var(--border-color);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+table.dl-table tbody tr {
+  border-bottom: 1px solid var(--border-color);
+  cursor: pointer;
+}
+
+table.dl-table tbody tr:nth-child(even) {
+  background: var(--row-alt);
+}
+
+table.dl-table tbody tr:hover {
+  background: var(--bg-hover);
+}
+
+table.dl-table tbody tr.selected {
+  background: var(--bg-selected);
+  color: var(--fg-selected);
+}
+
+table.dl-table td {
+  padding: 6px 10px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 260px;
+}
+
+.progress-cell {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 150px;
+}
+
+.progress-track {
+  flex: 1;
+  height: 10px;
+  background: rgba(128, 128, 128, 0.2);
+  border-radius: 3px;
+  overflow: hidden;
+  border: 1px solid var(--border-color);
+}
+
+.progress-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.2s ease;
+}
+
+.progress-fill.completed {
+  background: #16a34a;
+}
+
+.progress-fill.error {
+  background: #dc2626;
+}
+
+/* =========================================================
+   STATUS BAR
+   ========================================================= */
+.statusbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 12px;
+  font-size: 12px;
+  background: var(--bg-menubar);
+  border-top: 1px solid var(--border-color);
+  color: var(--fg-muted);
+}
+
+/* =========================================================
+   MODALS
+   ========================================================= */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 50;
+}
+
+.modal-card {
+  width: 520px;
+  max-width: 94vw;
+  background: var(--bg-panel);
+  color: var(--fg-main);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius);
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.35);
+  overflow: hidden;
+}
+
+.modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  background: var(--bg-header);
+  border-bottom: 1px solid var(--border-color);
+  font-weight: 600;
+}
+
+.modal-body {
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.form-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.form-row label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-muted);
+}
+
+.form-row input,
+.form-row select {
+  padding: 7px 10px;
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  background: var(--bg-app);
+  color: var(--fg-main);
+  font-size: 13px;
+}
+
+.input-group {
+  display: flex;
+  gap: 6px;
+}
+
+.input-group input {
+  flex: 1;
+}
+
+.btn {
+  padding: 7px 14px;
+  border-radius: 4px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-app);
+  color: var(--fg-main);
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.btn:hover {
+  background: var(--bg-hover);
+}
+
+.btn-primary {
+  background: var(--accent);
+  color: #ffffff;
+  border-color: var(--accent);
+}
+
+.btn-primary:hover {
+  background: var(--accent-hover);
+}
+
+.modal-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--border-color);
+  background: var(--bg-menubar);
+}
+
+/* Segmented Chunk Bar (Classic IDM Progress) */
+.chunk-bar {
+  display: flex;
+  gap: 2px;
+  height: 18px;
+  padding: 2px;
+  background: var(--bg-app);
+  border: 1px solid var(--border-color);
+  border-radius: 3px;
+}
+
+.chunk-seg {
+  flex: 1;
+  background: rgba(128, 128, 128, 0.2);
+  position: relative;
+  overflow: hidden;
+}
+
+.chunk-seg-fill {
+  height: 100%;
+  background: var(--accent);
+}

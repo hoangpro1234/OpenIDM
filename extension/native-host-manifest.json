@@ -1,0 +1,9 @@
+{
+  "name": "io.openidm.native",
+  "description": "OpenIDM Native Messaging Host",
+  "path": "C:\\Program Files\\OpenIDM\\openidm-native-host.exe",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://REPLACE_WITH_YOUR_EXTENSION_ID/"
+  ]
+}
