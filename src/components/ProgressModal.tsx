@@ -75,13 +75,21 @@ export function ProgressModal({ item, onClose, onPause, onResume, onOpenFolder }
 
           {item.chunks.length > 0 && (
             <div className="form-row">
-              <label>Connections / Chunks ({item.chunks.length})</label>
+              <label>
+                Connections / Chunks ({item.threads}
+                {item.chunks.length !== item.threads ? ` · ${item.chunks.length} segments` : ""})
+              </label>
               <div className="chunk-bar">
-                {item.chunks.map((c) => {
+                {item.chunks.map((c, idx) => {
                   const total = c.end - c.start + 1;
                   const segPct = total > 0 ? Math.min(100, (c.downloaded / total) * 100) : 0;
                   return (
-                    <div key={c.index} className="chunk-seg" title={`Chunk #${c.index + 1}: ${segPct.toFixed(1)}%`}>
+                    <div
+                      key={c.index}
+                      className="chunk-seg"
+                      style={{ flexGrow: Math.max(1, total), flexBasis: 0 }}
+                      title={`Chunk #${idx + 1}: ${segPct.toFixed(1)}% (${formatBytes(total)})`}
+                    >
                       <div className="chunk-seg-fill" style={{ width: `${segPct}%` }} />
                     </div>
                   );

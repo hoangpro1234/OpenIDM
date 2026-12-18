@@ -2,6 +2,17 @@
 
 Tất cả các thay đổi quan trọng của **OpenIDM** được ghi nhận tại đây theo từng phiên bản.
 
+## [v0.1.2] - 2026-12-18
+
+### Sửa lỗi / Fixed
+- **Tải file chậm trên các server hỗ trợ HTTP/2 (Telegram, GitHub, CDN):** Sửa lỗi `reqwest` gộp chung toàn bộ 8–32 luồng vào một kết nối TCP HTTP/2 duy nhất gây nghẽn băng thông và đói luồng. Nay mỗi luồng tải dùng kết nối HTTP/1.1 TCP độc lập (`chunk_client`) kèm keep-alive để đạt tốc độ đa luồng thực thụ.
+- **Kẹt tốc độ ở đoạn cuối (Straggler chunks):** Sửa tình trạng các luồng tải xong sớm phải dừng chờ các luồng còn lại bò chậm ở cuối file; sửa luôn lỗi đóng stream sớm âm thầm (`Premature EOF`) và kết nối treo vô thời hạn khi mất gói tin.
+
+### Tính năng mới & Cải tiến / Added & Improved
+- **Chia đoạn động chuẩn IDM (Dynamic Work-Stealing):** Khi một luồng hoàn thành xong phân đoạn của mình, nó sẽ tự động chia đôi phần dung lượng lớn nhất còn lại từ luồng đang tải chậm để phụ tải song song (ngưỡng chia tối thiểu 512 KiB).
+- **Chống treo & phục hồi lỗi mạng thông minh:** Bổ sung timeout kết nối/đọc luồng (15s/12s), tự thử lại từ đúng byte offset đã tải (lên đến 8 lần), tự giảm nhẹ số kết nối khi server trả về `429`/`503`, và dùng `User-Agent` chuẩn trình duyệt.
+- **Thanh tiến trình & tốc độ mượt hơn:** Tính tốc độ bằng cửa sổ trượt 2 giây, ghi đệm định kỳ mỗi 300ms khi tải chậm, và hiển thị từng phân đoạn động trong cửa sổ *Download Progress* theo đúng tỷ lệ dung lượng.
+
 ## [v0.1.1] - 2026-12-18
 
 ### Tính năng mới / Added

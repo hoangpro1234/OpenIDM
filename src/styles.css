@@ -504,7 +504,7 @@ table.dl-table td {
 /* Segmented Chunk Bar (Classic IDM Progress) */
 .chunk-bar {
   display: flex;
-  gap: 2px;
+  gap: 1px;
   height: 18px;
   padding: 2px;
   background: var(--bg-app);
@@ -513,7 +513,7 @@ table.dl-table td {
 }
 
 .chunk-seg {
-  flex: 1;
+  min-width: 2px;
   background: rgba(128, 128, 128, 0.2);
   position: relative;
   overflow: hidden;

@@ -11,11 +11,11 @@ use reqwest::header::{
 };
 use reqwest::Client;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Mutex, RwLock, watch};
@@ -25,6 +25,13 @@ use uuid::Uuid;
 const MIN_MULTI_THREAD_SIZE: u64 = 256 * 1024; // 256 KB
 const WRITE_BUF_CAPACITY: usize = 256 * 1024; // 256 KiB
 const PART_SUFFIX: &str = ".openidm.part";
+const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+const MIN_STEAL_BYTES: u64 = 512 * 1024; // 512 KiB minimum remaining before splitting
+const MAX_DYNAMIC_SEGMENTS: usize = 128;
+const CHUNK_SEND_TIMEOUT: Duration = Duration::from_secs(15);
+const CHUNK_READ_TIMEOUT: Duration = Duration::from_secs(12);
+const WRITE_FLUSH_INTERVAL: Duration = Duration::from_millis(300);
+const MAX_SEGMENT_RETRIES: u32 = 8;
 
 pub fn build_chunks(total_size: u64, requested_threads: usize) -> Vec<ChunkState> {
     if total_size == 0 {
@@ -236,22 +243,296 @@ fn is_non_retryable_http_error(err: &anyhow::Error) -> bool {
         .map_or(false, |s| matches!(s.as_u16(), 401 | 403 | 404 | 410))
 }
 
-fn flush_chunk_buf(
-    file: &File,
-    base_offset: u64,
-    current_downloaded: &mut u64,
-    progress: &AtomicU64,
-    write_buf: &mut Vec<u8>,
-) -> std::io::Result<()> {
-    if write_buf.is_empty() {
-        return Ok(());
+fn is_rate_limit_or_busy_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<reqwest::Error>()
+        .and_then(|e| e.status())
+        .map_or(false, |s| matches!(s.as_u16(), 429 | 503))
+}
+
+#[derive(Clone)]
+struct StreamTarget {
+    url: String,
+    headers: Vec<(HeaderName, HeaderValue)>,
+    file: Arc<File>,
+    logical_offset: u64,
+    subrange_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+struct LiveSegment {
+    id: usize,
+    target_idx: usize,
+    file_start: u64,
+    file_end: u64, // inclusive
+    downloaded: u64,
+    in_flight_to: u64,
+    active: bool,
+}
+
+impl LiveSegment {
+    fn total_bytes(&self) -> u64 {
+        if self.file_end >= self.file_start {
+            self.file_end - self.file_start + 1
+        } else {
+            0
+        }
     }
-    let write_offset = base_offset + *current_downloaded;
-    write_at_offset(file, write_offset, write_buf)?;
-    *current_downloaded += write_buf.len() as u64;
-    progress.store(*current_downloaded, Ordering::Relaxed);
+
+    fn is_complete(&self) -> bool {
+        self.downloaded >= self.total_bytes()
+    }
+}
+
+struct SegmentPool {
+    segments: Vec<LiveSegment>,
+    next_id: usize,
+    allow_splitting: bool,
+}
+
+impl SegmentPool {
+    fn new(mut segments: Vec<LiveSegment>, allow_splitting: bool) -> Self {
+        segments.sort_by_key(|s| (s.target_idx, s.file_start));
+        let next_id = segments.iter().map(|s| s.id + 1).max().unwrap_or(0);
+        Self {
+            segments,
+            next_id,
+            allow_splitting,
+        }
+    }
+
+    fn find_idx(&self, seg_id: usize) -> Option<usize> {
+        self.segments.iter().position(|s| s.id == seg_id)
+    }
+
+    fn claim_or_steal(&mut self) -> Option<usize> {
+        if let Some(seg) = self
+            .segments
+            .iter_mut()
+            .find(|s| !s.active && s.file_end >= s.file_start && s.file_start + s.downloaded <= s.file_end)
+        {
+            seg.active = true;
+            seg.in_flight_to = seg.file_start + seg.downloaded;
+            return Some(seg.id);
+        }
+
+        if !self.allow_splitting || self.segments.len() >= MAX_DYNAMIC_SEGMENTS {
+            return None;
+        }
+
+        let mut best: Option<(usize, u64, u64)> = None;
+        for (idx, s) in self.segments.iter().enumerate() {
+            if !s.active || s.file_end < s.file_start {
+                continue;
+            }
+            let safe_pos = s.in_flight_to.max(s.file_start + s.downloaded);
+            let remaining = (s.file_end + 1).saturating_sub(safe_pos);
+            if remaining >= MIN_STEAL_BYTES {
+                if best.map_or(true, |(_, _, best_rem)| remaining > best_rem) {
+                    best = Some((idx, safe_pos, remaining));
+                }
+            }
+        }
+
+        let (best_idx, best_safe_pos, best_remaining) = best?;
+        let mid = best_safe_pos + (best_remaining / 2) - 1;
+        let old_end = self.segments[best_idx].file_end;
+        if mid >= old_end {
+            return None;
+        }
+        let target_idx = self.segments[best_idx].target_idx;
+        self.segments[best_idx].file_end = mid;
+
+        let new_id = self.next_id;
+        self.next_id += 1;
+        let new_start = mid + 1;
+        self.segments.insert(
+            best_idx + 1,
+            LiveSegment {
+                id: new_id,
+                target_idx,
+                file_start: new_start,
+                file_end: old_end,
+                downloaded: 0,
+                in_flight_to: new_start,
+                active: true,
+            },
+        );
+        Some(new_id)
+    }
+
+    fn get_segment_bounds(&self, seg_id: usize) -> Option<(usize, u64, u64, u64)> {
+        self.find_idx(seg_id).map(|idx| {
+            let s = &self.segments[idx];
+            (s.target_idx, s.file_start, s.downloaded, s.file_end)
+        })
+    }
+
+    fn prepare_flush(&mut self, seg_id: usize, buf_len: usize) -> Option<(u64, usize, u64)> {
+        let idx = self.find_idx(seg_id)?;
+        let s = &mut self.segments[idx];
+        let seg_total = s.total_bytes();
+        let remaining = seg_total.saturating_sub(s.downloaded);
+        let to_write = (buf_len as u64).min(remaining) as usize;
+        let write_offset = s.file_start + s.downloaded;
+        s.in_flight_to = write_offset + to_write as u64;
+        Some((write_offset, to_write, seg_total))
+    }
+
+    fn commit_flush(&mut self, seg_id: usize, written: usize) -> (bool, u64) {
+        if let Some(idx) = self.find_idx(seg_id) {
+            let s = &mut self.segments[idx];
+            s.downloaded += written as u64;
+            s.in_flight_to = s.file_start + s.downloaded;
+            return (s.is_complete(), s.total_bytes());
+        }
+        (true, 0)
+    }
+
+    fn abort_flush(&mut self, seg_id: usize) {
+        if let Some(idx) = self.find_idx(seg_id) {
+            let s = &mut self.segments[idx];
+            s.in_flight_to = s.file_start + s.downloaded;
+        }
+    }
+
+    fn release(&mut self, seg_id: usize) {
+        if let Some(idx) = self.find_idx(seg_id) {
+            let s = &mut self.segments[idx];
+            s.in_flight_to = s.file_start + s.downloaded;
+            s.active = false;
+        }
+    }
+
+    fn is_complete(&self, seg_id: usize) -> bool {
+        self.find_idx(seg_id)
+            .map_or(true, |idx| self.segments[idx].is_complete())
+    }
+
+    fn all_completed(&self) -> bool {
+        self.segments.iter().all(|s| s.is_complete())
+    }
+
+    fn total_downloaded(&self) -> u64 {
+        self.segments
+            .iter()
+            .map(|s| s.downloaded.min(s.total_bytes()))
+            .sum()
+    }
+
+    fn snapshot(&self, targets: &[StreamTarget]) -> (Vec<ChunkState>, u64) {
+        let mut total_downloaded = 0u64;
+        let mut chunks = Vec::with_capacity(self.segments.len());
+        for s in &self.segments {
+            let total = s.total_bytes();
+            let d = s.downloaded.min(total);
+            total_downloaded += d;
+            let off = targets
+                .get(s.target_idx)
+                .map(|t| t.logical_offset)
+                .unwrap_or(0);
+            chunks.push(ChunkState {
+                index: s.id,
+                start: off + s.file_start,
+                end: off + s.file_end,
+                downloaded: d,
+                completed: d >= total,
+            });
+        }
+        (chunks, total_downloaded)
+    }
+}
+
+fn flush_segment_buf(
+    pool: &Arc<std::sync::Mutex<SegmentPool>>,
+    file: &File,
+    seg_id: usize,
+    write_buf: &mut Vec<u8>,
+) -> std::io::Result<(bool, u64)> {
+    let prep = {
+        let mut p = pool.lock().unwrap();
+        p.prepare_flush(seg_id, write_buf.len())
+    };
+    let Some((write_offset, to_write, _)) = prep else {
+        write_buf.clear();
+        return Ok((true, 0));
+    };
+
+    if to_write > 0 {
+        if let Err(e) = write_at_offset(file, write_offset, &write_buf[..to_write]) {
+            let mut p = pool.lock().unwrap();
+            p.abort_flush(seg_id);
+            return Err(e);
+        }
+    }
+
+    let (done, seg_len) = {
+        let mut p = pool.lock().unwrap();
+        p.commit_flush(seg_id, to_write)
+    };
     write_buf.clear();
-    Ok(())
+    Ok((done, seg_len))
+}
+
+async fn wait_cancelled(r1: &mut watch::Receiver<bool>, r2: &mut watch::Receiver<bool>) {
+    let mut r1_closed = false;
+    let mut r2_closed = false;
+    loop {
+        if *r1.borrow_and_update() || *r2.borrow_and_update() {
+            return;
+        }
+        match (r1_closed, r2_closed) {
+            (true, true) => return,
+            (true, false) => {
+                if r2.changed().await.is_err() {
+                    r2_closed = true;
+                }
+            }
+            (false, true) => {
+                if r1.changed().await.is_err() {
+                    r1_closed = true;
+                }
+            }
+            (false, false) => {
+                tokio::select! {
+                    res = r1.changed() => {
+                        if res.is_err() { r1_closed = true; }
+                    }
+                    res = r2.changed() => {
+                        if res.is_err() { r2_closed = true; }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct ActiveWorkerGuard {
+    count: Arc<AtomicUsize>,
+    decremented: bool,
+}
+
+impl ActiveWorkerGuard {
+    fn decrement_once(&mut self) {
+        if !self.decremented {
+            self.decremented = true;
+            let _ = self
+                .count
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    Some(n.saturating_sub(1))
+                });
+        }
+    }
+}
+
+impl Drop for ActiveWorkerGuard {
+    fn drop(&mut self) {
+        self.decrement_once();
+    }
+}
+
+enum TransferOutcome {
+    Completed(u64),
+    Cancelled,
 }
 
 fn parse_content_range_total(header_val: &str) -> Option<u64> {
@@ -268,6 +549,7 @@ pub struct DownloadManager {
     speed_limit_kbps: Arc<AtomicU64>,
     events: broadcast::Sender<DownloadEvent>,
     client: Client,
+    chunk_client: Client,
 }
 
 impl DownloadManager {
@@ -289,12 +571,25 @@ impl DownloadManager {
 
         let (events, _) = broadcast::channel(512);
         let client = Client::builder()
-            .user_agent("OpenIDM/0.1 (Windows NT 10.0; Win64; x64)")
+            .user_agent(BROWSER_USER_AGENT)
             .redirect(reqwest::redirect::Policy::limited(10))
-            .connect_timeout(Duration::from_secs(20))
+            .connect_timeout(Duration::from_secs(15))
             .pool_max_idle_per_host(32)
+            .tcp_keepalive(Some(Duration::from_secs(15)))
             .tcp_nodelay(true)
             .http2_adaptive_window(true)
+            .build()?;
+
+        // Multi-connection HTTP/1.1 client guarantees an independent TCP socket per worker
+        let chunk_client = Client::builder()
+            .user_agent(BROWSER_USER_AGENT)
+            .redirect(reqwest::redirect::Policy::limited(10))
+            .connect_timeout(Duration::from_secs(12))
+            .pool_max_idle_per_host(64)
+            .pool_idle_timeout(Duration::from_secs(60))
+            .tcp_keepalive(Some(Duration::from_secs(15)))
+            .tcp_nodelay(true)
+            .http1_only()
             .build()?;
 
         Ok(Arc::new(Self {
@@ -306,6 +601,7 @@ impl DownloadManager {
             speed_limit_kbps: Arc::new(AtomicU64::new(initial_speed_limit)),
             events,
             client,
+            chunk_client,
         }))
     }
 
@@ -652,16 +948,25 @@ impl DownloadManager {
 
         // Single-stream fallback when total_size is unknown or chunks are empty
         if item.chunks.is_empty() {
-            let resp = self
-                .client
-                .get(&item.url)
-                .send()
-                .await?
-                .error_for_status()?;
+            let send_fut = tokio::time::timeout(CHUNK_SEND_TIMEOUT, self.client.get(&item.url).send());
+            let resp = tokio::select! {
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() {
+                        return Ok(());
+                    }
+                    return Ok(());
+                }
+                res = send_fut => {
+                    res.map_err(|_| anyhow!("Timed out waiting for server response"))??
+                }
+            }
+            .error_for_status()?;
+
             let mut stream = resp.bytes_stream();
             let mut offset = 0u64;
+            let mut samples: VecDeque<(Instant, u64)> = VecDeque::with_capacity(16);
+            samples.push_back((Instant::now(), 0));
             let mut last_tick = Instant::now();
-            let mut bytes_since_tick = 0u64;
 
             loop {
                 tokio::select! {
@@ -670,18 +975,31 @@ impl DownloadManager {
                             return Ok(());
                         }
                     }
-                    chunk_opt = stream.next() => {
-                        match chunk_opt {
-                            Some(Ok(bytes)) => {
+                    chunk_res = tokio::time::timeout(CHUNK_READ_TIMEOUT, stream.next()) => {
+                        match chunk_res {
+                            Ok(Some(Ok(bytes))) => {
                                 write_at_offset(&file, offset, &bytes)?;
                                 offset += bytes.len() as u64;
-                                bytes_since_tick += bytes.len() as u64;
 
-                                if last_tick.elapsed() >= Duration::from_millis(250) {
-                                    let secs = last_tick.elapsed().as_secs_f64().max(0.001);
-                                    let speed = (bytes_since_tick as f64 / secs) as u64;
-                                    bytes_since_tick = 0;
-                                    last_tick = Instant::now();
+                                if last_tick.elapsed() >= Duration::from_millis(200) {
+                                    let now = Instant::now();
+                                    samples.push_back((now, offset));
+                                    while samples.len() > 2 {
+                                        if let Some(&(oldest_t, _)) = samples.front() {
+                                            if now.duration_since(oldest_t) > Duration::from_secs(2) {
+                                                samples.pop_front();
+                                            } else {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    let speed = if let (Some(&(ot, ob)), Some(&(nt, nb))) = (samples.front(), samples.back()) {
+                                        let secs = nt.duration_since(ot).as_secs_f64();
+                                        if secs > 0.01 { (nb.saturating_sub(ob) as f64 / secs) as u64 } else { 0 }
+                                    } else {
+                                        0
+                                    };
+                                    last_tick = now;
 
                                     let mut map = self.items.write().await;
                                     if let Some(it) = map.get_mut(&id) {
@@ -691,8 +1009,9 @@ impl DownloadManager {
                                     }
                                 }
                             }
-                            Some(Err(e)) => return Err(e.into()),
-                            None => break,
+                            Ok(Some(Err(e))) => return Err(e.into()),
+                            Ok(None) => break,
+                            Err(_) => return Err(anyhow!("Connection stalled (read timeout)")),
                         }
                     }
                 }
@@ -702,152 +1021,398 @@ impl DownloadManager {
             return self.finalize_download(&id, &part_path, &save_dir, &item.filename, offset).await;
         }
 
-        // Multi-threaded chunked download
-        let shared_chunks: Vec<Arc<AtomicU64>> = item
+        let targets = vec![StreamTarget {
+            url: item.url.clone(),
+            headers: vec![],
+            file,
+            logical_offset: 0,
+            subrange_bytes: None,
+        }];
+        let initial_segments: Vec<LiveSegment> = item
             .chunks
             .iter()
-            .map(|c| Arc::new(AtomicU64::new(c.downloaded)))
+            .map(|c| {
+                let total = c.total_bytes();
+                let d = c.downloaded.min(total);
+                LiveSegment {
+                    id: c.index,
+                    target_idx: 0,
+                    file_start: c.start,
+                    file_end: c.end,
+                    downloaded: d,
+                    in_flight_to: c.start + d,
+                    active: false,
+                }
+            })
             .collect();
 
-        let mut handles = Vec::new();
-        for (idx, chunk) in item.chunks.iter().enumerate() {
-            if chunk.completed || chunk.downloaded >= chunk.total_bytes() {
-                continue;
-            }
+        let worker_count = if item.supports_range {
+            item.threads.clamp(1, 32)
+        } else {
+            1
+        };
 
-            let client = self.client.clone();
-            let url = item.url.clone();
-            let file_ref = Arc::clone(&file);
-            let progress = Arc::clone(&shared_chunks[idx]);
+        match self
+            .run_segmented_transfer(
+                &id,
+                targets,
+                initial_segments,
+                worker_count,
+                item.supports_range,
+                item.total_size,
+                &mut cancel_rx,
+                true,
+            )
+            .await?
+        {
+            TransferOutcome::Cancelled => Ok(()),
+            TransferOutcome::Completed(final_downloaded) => {
+                self.finalize_download(&id, &part_path, &save_dir, &item.filename, final_downloaded)
+                    .await
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_segmented_transfer(
+        self: &Arc<Self>,
+        id: &str,
+        targets: Vec<StreamTarget>,
+        initial_segments: Vec<LiveSegment>,
+        worker_count: usize,
+        allow_splitting: bool,
+        total_size: Option<u64>,
+        cancel_rx: &mut watch::Receiver<bool>,
+        save_chunks_on_cancel: bool,
+    ) -> Result<TransferOutcome> {
+        let targets = Arc::new(targets);
+        let pool = Arc::new(std::sync::Mutex::new(SegmentPool::new(
+            initial_segments,
+            allow_splitting,
+        )));
+        let initial_downloaded = pool.lock().unwrap().total_downloaded();
+        let worker_count = worker_count.clamp(1, 32);
+        let client = if worker_count > 1 {
+            self.chunk_client.clone()
+        } else {
+            self.client.clone()
+        };
+
+        let (internal_cancel_tx, internal_cancel_rx) = watch::channel(false);
+        let worker_failed = Arc::new(AtomicBool::new(false));
+        let alive_workers = Arc::new(AtomicUsize::new(worker_count));
+
+        let mut handles = Vec::with_capacity(worker_count);
+        for _worker_idx in 0..worker_count {
+            let client = client.clone();
+            let targets = Arc::clone(&targets);
+            let pool = Arc::clone(&pool);
             let mut rx = cancel_rx.clone();
-            let start = chunk.start;
-            let end = chunk.end;
+            let mut irx = internal_cancel_rx.clone();
+            let internal_tx = internal_cancel_tx.clone();
             let speed_limit_ref = Arc::clone(&self.speed_limit_kbps);
-            let thread_count = item.chunks.len().max(1) as u64;
+            let worker_failed_flag = Arc::clone(&worker_failed);
+            let alive_ref = Arc::clone(&alive_workers);
 
             let handle = tokio::spawn(async move {
-                let mut attempt = 0u32;
+                let mut _guard = ActiveWorkerGuard {
+                    count: Arc::clone(&alive_ref),
+                    decremented: false,
+                };
+
                 loop {
-                    let mut current_downloaded = progress.load(Ordering::Relaxed);
-                    let range_start = start + current_downloaded;
-                    if range_start > end {
+                    if *rx.borrow() || *irx.borrow() || worker_failed_flag.load(Ordering::Relaxed) {
                         return Ok::<(), anyhow::Error>(());
                     }
 
-                    let res: Result<(), anyhow::Error> = async {
-                        let resp = client
-                            .get(&url)
-                            .header(RANGE, format!("bytes={range_start}-{end}"))
-                            .send()
-                            .await?
-                            .error_for_status()?;
+                    let seg_id = {
+                        let mut p = pool.lock().unwrap();
+                        p.claim_or_steal()
+                    };
+                    let Some(seg_id) = seg_id else {
+                        return Ok(());
+                    };
 
-                        let mut stream = resp.bytes_stream();
-                        let mut window_start = Instant::now();
-                        let mut window_bytes = 0u64;
-                        let mut write_buf = Vec::with_capacity(WRITE_BUF_CAPACITY);
-
+                    let seg_res: Result<(), anyhow::Error> = async {
                         loop {
-                            tokio::select! {
-                                _ = rx.changed() => {
-                                    if *rx.borrow() {
-                                        flush_chunk_buf(&file_ref, start, &mut current_downloaded, &progress, &mut write_buf)?;
-                                        return Ok(());
-                                    }
-                                }
-                                next_bytes = stream.next() => {
-                                    match next_bytes {
-                                        Some(Ok(bytes)) => {
-                                            write_buf.extend_from_slice(&bytes);
-                                            if write_buf.len() >= WRITE_BUF_CAPACITY {
-                                                flush_chunk_buf(&file_ref, start, &mut current_downloaded, &progress, &mut write_buf)?;
-                                            }
-                                            window_bytes += bytes.len() as u64;
+                            if *rx.borrow()
+                                || *irx.borrow()
+                                || worker_failed_flag.load(Ordering::Relaxed)
+                            {
+                                return Ok(());
+                            }
 
-                                            // Speed limiter (per-thread share of global limit)
-                                            let limit_kbps = speed_limit_ref.load(Ordering::Relaxed);
-                                            apply_per_thread_limit(
-                                                limit_kbps,
-                                                thread_count,
-                                                &mut window_start,
-                                                &mut window_bytes,
-                                            )
-                                            .await;
+                            let bounds = {
+                                let p = pool.lock().unwrap();
+                                p.get_segment_bounds(seg_id)
+                            };
+                            let Some((target_idx, file_start, mut current_downloaded, file_end)) = bounds
+                            else {
+                                return Ok(());
+                            };
+                            let req_start = file_start + current_downloaded;
+                            if req_start > file_end {
+                                return Ok(());
+                            }
+
+                            let target = &targets[target_idx];
+                            let req_end = match target.subrange_bytes {
+                                Some(sr) => (req_start + sr - 1).min(file_end),
+                                None => file_end,
+                            };
+                            let subrange_target_downloaded = req_end - file_start + 1;
+
+                            let mut attempt = 0u32;
+                            loop {
+                                if *rx.borrow()
+                                    || *irx.borrow()
+                                    || worker_failed_flag.load(Ordering::Relaxed)
+                                {
+                                    return Ok(());
+                                }
+
+                                let latest = {
+                                    let p = pool.lock().unwrap();
+                                    p.get_segment_bounds(seg_id)
+                                };
+                                let Some((_, l_start, l_dl, l_end)) = latest else {
+                                    return Ok(());
+                                };
+                                current_downloaded = l_dl;
+                                let attempt_start = l_start + current_downloaded;
+                                if attempt_start > l_end || attempt_start > req_end {
+                                    break;
+                                }
+                                let attempt_end = req_end.min(l_end);
+
+                                let res: Result<(), anyhow::Error> = async {
+                                    let mut req = client.get(&target.url);
+                                    for (hk, hv) in &target.headers {
+                                        req = req.header(hk, hv);
+                                    }
+                                    let send_range =
+                                        allow_splitting || attempt_start > 0 || targets.len() > 1;
+                                    if send_range {
+                                        req = req.header(
+                                            RANGE,
+                                            format!("bytes={attempt_start}-{attempt_end}"),
+                                        );
+                                    }
+
+                                    let resp = tokio::select! {
+                                        _ = wait_cancelled(&mut rx, &mut irx) => {
+                                            return Ok(());
                                         }
-                                        Some(Err(e)) => {
-                                            let _ = flush_chunk_buf(&file_ref, start, &mut current_downloaded, &progress, &mut write_buf);
-                                            return Err(e.into());
+                                        res = tokio::time::timeout(CHUNK_SEND_TIMEOUT, req.send()) => {
+                                            res.map_err(|_| anyhow!("Timed out waiting for chunk response"))??
                                         }
-                                        None => {
-                                            flush_chunk_buf(&file_ref, start, &mut current_downloaded, &progress, &mut write_buf)?;
-                                            break;
+                                    }
+                                    .error_for_status()?;
+
+                                    if attempt_start > 0 && resp.status() == reqwest::StatusCode::OK {
+                                        return Err(anyhow!("Server ignored Range header (HTTP 200)"));
+                                    }
+
+                                    let mut stream = resp.bytes_stream();
+                                    let mut window_start = Instant::now();
+                                    let mut window_bytes = 0u64;
+                                    let mut last_flush = Instant::now();
+                                    let mut write_buf = Vec::with_capacity(WRITE_BUF_CAPACITY);
+                                    let mut cached_seg_len = l_end - l_start + 1;
+
+                                    loop {
+                                        tokio::select! {
+                                            _ = wait_cancelled(&mut rx, &mut irx) => {
+                                                let _ = flush_segment_buf(&pool, &target.file, seg_id, &mut write_buf);
+                                                return Ok(());
+                                            }
+                                            next_res = tokio::time::timeout(CHUNK_READ_TIMEOUT, stream.next()) => {
+                                                match next_res {
+                                                    Ok(Some(Ok(bytes))) => {
+                                                        write_buf.extend_from_slice(&bytes);
+                                                        window_bytes += bytes.len() as u64;
+
+                                                        let pending_total = current_downloaded + write_buf.len() as u64;
+                                                        let need_flush = write_buf.len() >= WRITE_BUF_CAPACITY
+                                                            || last_flush.elapsed() >= WRITE_FLUSH_INTERVAL
+                                                            || pending_total >= cached_seg_len;
+
+                                                        if need_flush {
+                                                            let (done, seg_len) = flush_segment_buf(
+                                                                &pool,
+                                                                &target.file,
+                                                                seg_id,
+                                                                &mut write_buf,
+                                                            )?;
+                                                            cached_seg_len = seg_len;
+                                                            current_downloaded = pool
+                                                                .lock()
+                                                                .unwrap()
+                                                                .get_segment_bounds(seg_id)
+                                                                .map(|b| b.2)
+                                                                .unwrap_or(current_downloaded);
+                                                            last_flush = Instant::now();
+                                                            if done {
+                                                                break;
+                                                            }
+                                                        }
+
+                                                        let limit_kbps = speed_limit_ref.load(Ordering::Relaxed);
+                                                        let share_threads = alive_ref.load(Ordering::Relaxed).max(1) as u64;
+                                                        apply_per_thread_limit(
+                                                            limit_kbps,
+                                                            share_threads,
+                                                            &mut window_start,
+                                                            &mut window_bytes,
+                                                        )
+                                                        .await;
+                                                    }
+                                                    Ok(Some(Err(e))) => {
+                                                        let _ = flush_segment_buf(&pool, &target.file, seg_id, &mut write_buf);
+                                                        return Err(e.into());
+                                                    }
+                                                    Ok(None) => {
+                                                        let (done, _) = flush_segment_buf(
+                                                            &pool,
+                                                            &target.file,
+                                                            seg_id,
+                                                            &mut write_buf,
+                                                        )?;
+                                                        if !done {
+                                                            let cur_dl = pool
+                                                                .lock()
+                                                                .unwrap()
+                                                                .get_segment_bounds(seg_id)
+                                                                .map(|b| b.2)
+                                                                .unwrap_or(0);
+                                                            let subrange_done = target.subrange_bytes.is_some()
+                                                                && cur_dl >= subrange_target_downloaded;
+                                                            if !subrange_done {
+                                                                return Err(anyhow!(
+                                                                    "Premature EOF at offset {}",
+                                                                    l_start + cur_dl
+                                                                ));
+                                                            }
+                                                        }
+                                                        break;
+                                                    }
+                                                    Err(_) => {
+                                                        let _ = flush_segment_buf(&pool, &target.file, seg_id, &mut write_buf);
+                                                        return Err(anyhow!("Connection stalled (read timeout)"));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Ok(())
+                                }
+                                .await;
+
+                                match res {
+                                    Ok(()) => break,
+                                    Err(e) => {
+                                        if *rx.borrow() || *irx.borrow() {
+                                            return Ok(());
+                                        }
+                                        if is_non_retryable_http_error(&e) {
+                                            return Err(e);
+                                        }
+                                        if is_rate_limit_or_busy_error(&e) && attempt >= 2 {
+                                            let stepped_down = alive_ref
+                                                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                                                    if n > 1 { Some(n - 1) } else { None }
+                                                })
+                                                .is_ok();
+                                            if stepped_down {
+                                                _guard.decremented = true;
+                                                return Ok(());
+                                            }
+                                        }
+                                        attempt += 1;
+                                        if attempt >= MAX_SEGMENT_RETRIES {
+                                            return Err(e);
+                                        }
+                                        let backoff = Duration::from_millis((300 * attempt as u64).min(2000));
+                                        tokio::select! {
+                                            _ = wait_cancelled(&mut rx, &mut irx) => return Ok(()),
+                                            _ = tokio::time::sleep(backoff) => {}
                                         }
                                     }
                                 }
                             }
+
+                            if target.subrange_bytes.is_none() || pool.lock().unwrap().is_complete(seg_id) {
+                                return Ok(());
+                            }
                         }
-                        Ok(())
                     }
                     .await;
 
-                    match res {
-                        Ok(()) => return Ok(()),
-                        Err(e) => {
-                            if *rx.borrow() {
-                                return Ok(());
-                            }
-                            if is_non_retryable_http_error(&e) {
-                                return Err(e);
-                            }
-                            attempt += 1;
-                            if attempt >= 5 {
-                                return Err(e);
-                            }
-                            tokio::time::sleep(Duration::from_millis(500 * attempt as u64)).await;
-                        }
+                    {
+                        let mut p = pool.lock().unwrap();
+                        p.release(seg_id);
+                    }
+
+                    if let Err(e) = seg_res {
+                        worker_failed_flag.store(true, Ordering::Relaxed);
+                        let _ = internal_tx.send(true);
+                        return Err(e);
+                    }
+                    if _guard.decremented {
+                        return Ok(());
                     }
                 }
             });
             handles.push(handle);
         }
 
-        // Progress reporter loop
-        let mut last_total = item.downloaded_size;
-        let mut last_tick = Instant::now();
+        // Progress reporter loop with 2-second sliding window speed average
+        let mut samples: VecDeque<(Instant, u64)> = VecDeque::with_capacity(16);
+        samples.push_back((Instant::now(), initial_downloaded));
         let mut db_tick = Instant::now();
-        let mut smoothed_speed: f64 = 0.0;
+        let mut reporter_irx = internal_cancel_rx.clone();
 
         loop {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::select! {
+                _ = wait_cancelled(cancel_rx, &mut reporter_irx) => {
+                    break;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
 
-            if *cancel_rx.borrow() {
+            if *cancel_rx.borrow() || worker_failed.load(Ordering::Relaxed) {
                 break;
             }
 
             let all_finished = handles.iter().all(|h| h.is_finished());
-            let mut total_downloaded = 0u64;
-            let mut updated_chunks = item.chunks.clone();
-
-            for (i, c) in updated_chunks.iter_mut().enumerate() {
-                let d = shared_chunks[i].load(Ordering::Relaxed).min(c.total_bytes());
-                c.downloaded = d;
-                c.completed = d >= c.total_bytes();
-                total_downloaded += d;
-            }
-
-            let elapsed = last_tick.elapsed().as_secs_f64().max(0.001);
-            let delta = total_downloaded.saturating_sub(last_total);
-            let instant_speed = delta as f64 / elapsed;
-            smoothed_speed = if smoothed_speed == 0.0 {
-                instant_speed
-            } else {
-                smoothed_speed * 0.65 + instant_speed * 0.35
+            let (updated_chunks, total_downloaded) = {
+                let p = pool.lock().unwrap();
+                p.snapshot(&targets)
             };
-            let speed_bps = smoothed_speed as u64;
-            last_total = total_downloaded;
-            last_tick = Instant::now();
 
-            let eta_seconds = item.total_size.and_then(|total| {
+            let now = Instant::now();
+            samples.push_back((now, total_downloaded));
+            while samples.len() > 2 {
+                if let Some(&(oldest_t, _)) = samples.front() {
+                    if now.duration_since(oldest_t) > Duration::from_secs(2) {
+                        samples.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            let speed_bps = if let (Some(&(ot, ob)), Some(&(nt, nb))) = (samples.front(), samples.back()) {
+                let secs = nt.duration_since(ot).as_secs_f64();
+                if secs > 0.01 {
+                    (nb.saturating_sub(ob) as f64 / secs) as u64
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+
+            let eta_seconds = total_size.and_then(|total| {
                 if speed_bps > 0 && total > total_downloaded {
                     Some((total - total_downloaded) / speed_bps)
                 } else {
@@ -857,7 +1422,7 @@ impl DownloadManager {
 
             {
                 let mut map = self.items.write().await;
-                if let Some(it) = map.get_mut(&id) {
+                if let Some(it) = map.get_mut(id) {
                     if it.status != DownloadStatus::Downloading {
                         break;
                     }
@@ -879,37 +1444,81 @@ impl DownloadManager {
             }
         }
 
-        // Check if any worker errored
-        for handle in handles {
-            if let Ok(Err(e)) = handle.await {
-                return Err(e);
-            }
-        }
-
         if *cancel_rx.borrow() {
-            // Save final paused chunk state
-            let mut map = self.items.write().await;
-            if let Some(it) = map.get_mut(&id) {
-                let mut total_downloaded = 0u64;
-                for (i, c) in it.chunks.iter_mut().enumerate() {
-                    let d = shared_chunks[i].load(Ordering::Relaxed).min(c.total_bytes());
-                    c.downloaded = d;
-                    c.completed = d >= c.total_bytes();
-                    total_downloaded += d;
+            let _ = internal_cancel_tx.send(true);
+            let drain = tokio::time::timeout(Duration::from_secs(2), async {
+                for h in &mut handles {
+                    let _ = h.await;
                 }
-                it.downloaded_size = total_downloaded;
-                it.speed_bps = 0;
-                it.eta_seconds = None;
-                let _ = self.db.upsert_download(it);
-                let _ = self.events.send(DownloadEvent::Updated { item: it.clone() });
+            })
+            .await;
+            if drain.is_err() {
+                for h in handles {
+                    h.abort();
+                }
             }
-            return Ok(());
+
+            if save_chunks_on_cancel {
+                let (final_chunks, final_downloaded) = {
+                    let p = pool.lock().unwrap();
+                    p.snapshot(&targets)
+                };
+                let mut map = self.items.write().await;
+                if let Some(it) = map.get_mut(id) {
+                    it.chunks = final_chunks;
+                    it.downloaded_size = final_downloaded;
+                    it.speed_bps = 0;
+                    it.eta_seconds = None;
+                    let _ = self.db.upsert_download(it);
+                    let _ = self.events.send(DownloadEvent::Updated { item: it.clone() });
+                }
+            }
+            drop(targets);
+            return Ok(TransferOutcome::Cancelled);
         }
 
-        drop(file);
-        let final_downloaded: u64 = shared_chunks.iter().map(|a| a.load(Ordering::Relaxed)).sum();
-        self.finalize_download(&id, &part_path, &save_dir, &item.filename, final_downloaded)
-            .await
+        let mut first_err = None;
+        for handle in handles {
+            match handle.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+                Err(e) => {
+                    if first_err.is_none() && !e.is_cancelled() {
+                        first_err = Some(anyhow!("Download worker panicked: {e}"));
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            drop(targets);
+            return Err(err);
+        }
+
+        let (all_done, final_chunks, final_downloaded) = {
+            let p = pool.lock().unwrap();
+            let done = p.all_completed();
+            let (chunks, total_dl) = p.snapshot(&targets);
+            (done, chunks, total_dl)
+        };
+        if !all_done {
+            drop(targets);
+            return Err(anyhow!("Incomplete download: missing bytes"));
+        }
+
+        {
+            let mut map = self.items.write().await;
+            if let Some(it) = map.get_mut(id) {
+                it.chunks = final_chunks;
+                it.downloaded_size = final_downloaded;
+            }
+        }
+
+        drop(targets);
+        Ok(TransferOutcome::Completed(final_downloaded))
     }
 
     async fn finalize_download(
@@ -1203,21 +1812,12 @@ impl DownloadManager {
             vec![requested_threads]
         };
 
-        struct WorkerSpec {
-            stream_url: String,
-            headers: Vec<(HeaderName, HeaderValue)>,
-            file_handle: Arc<File>,
-            file_start: u64,
-            file_end: u64,
-            progress: Arc<AtomicU64>,
-        }
-
         let mut part_paths = Vec::with_capacity(plan.streams.len());
+        let mut targets = Vec::with_capacity(plan.streams.len());
+        let mut initial_segments = Vec::new();
         let mut combined_chunks = Vec::new();
-        let mut shared_chunks = Vec::new();
-        let mut worker_specs = Vec::new();
         let mut logical_offset = 0u64;
-        let mut chunk_index = 0usize;
+        let mut seg_id = 0usize;
 
         for (s_idx, stream) in plan.streams.iter().enumerate() {
             let sz = stream_sizes[s_idx];
@@ -1237,7 +1837,7 @@ impl DownloadManager {
             let mut hdrs = Vec::new();
             for (k, v) in &stream.http_headers {
                 let lower = k.to_ascii_lowercase();
-                if lower == "range" || lower == "host" {
+                if lower == "range" || lower == "host" || lower == "accept-encoding" {
                     continue;
                 }
                 if let (Ok(hn), Ok(hv)) = (
@@ -1248,262 +1848,72 @@ impl DownloadManager {
                 }
             }
 
+            targets.push(StreamTarget {
+                url: stream.url.clone(),
+                headers: hdrs,
+                file: file_arc,
+                logical_offset,
+                subrange_bytes: Some(MEDIA_SUBRANGE_BYTES),
+            });
+
             let stream_chunks = build_chunks(sz, thread_counts[s_idx]);
             for sc in stream_chunks {
-                let progress = Arc::new(AtomicU64::new(0));
                 combined_chunks.push(ChunkState {
-                    index: chunk_index,
+                    index: seg_id,
                     start: logical_offset + sc.start,
                     end: logical_offset + sc.end,
                     downloaded: 0,
                     completed: false,
                 });
-                shared_chunks.push(Arc::clone(&progress));
-                worker_specs.push(WorkerSpec {
-                    stream_url: stream.url.clone(),
-                    headers: hdrs.clone(),
-                    file_handle: Arc::clone(&file_arc),
+                initial_segments.push(LiveSegment {
+                    id: seg_id,
+                    target_idx: s_idx,
                     file_start: sc.start,
                     file_end: sc.end,
-                    progress,
+                    downloaded: 0,
+                    in_flight_to: sc.start,
+                    active: false,
                 });
-                chunk_index += 1;
+                seg_id += 1;
             }
             logical_offset += sz;
         }
 
-        let thread_count_u64 = combined_chunks.len().max(1) as u64;
+        let actual_workers = combined_chunks.len().clamp(1, requested_threads);
         {
             let mut map = self.items.write().await;
             if let Some(it) = map.get_mut(id) {
                 it.total_size = Some(total_bytes);
                 it.downloaded_size = 0;
                 it.supports_range = true;
-                it.threads = combined_chunks.len();
-                it.chunks = combined_chunks.clone();
+                it.threads = actual_workers;
+                it.chunks = combined_chunks;
                 let _ = self.db.upsert_download(it);
                 let _ = self.events.send(DownloadEvent::Updated { item: it.clone() });
             }
         }
 
-        let worker_failed = Arc::new(AtomicBool::new(false));
-        let mut handles = Vec::with_capacity(worker_specs.len());
-        for spec in worker_specs {
-            let client = self.client.clone();
-            let mut rx = cancel_rx.clone();
-            let speed_limit_ref = Arc::clone(&self.speed_limit_kbps);
-            let worker_failed_flag = Arc::clone(&worker_failed);
-
-            let handle = tokio::spawn(async move {
-                let chunk_len = spec.file_end - spec.file_start + 1;
-                let mut current_downloaded = 0u64;
-                let mut window_start = Instant::now();
-                let mut window_bytes = 0u64;
-                let mut write_buf = Vec::with_capacity(WRITE_BUF_CAPACITY);
-
-                while current_downloaded < chunk_len {
-                    if *rx.borrow() || worker_failed_flag.load(Ordering::Relaxed) {
-                        return Ok::<(), anyhow::Error>(());
-                    }
-
-                    let sub_end = (spec.file_start + current_downloaded + MEDIA_SUBRANGE_BYTES - 1)
-                        .min(spec.file_end);
-                    let mut attempt = 0u32;
-
-                    loop {
-                        if *rx.borrow() || worker_failed_flag.load(Ordering::Relaxed) {
-                            return Ok(());
-                        }
-                        let req_start = spec.file_start + current_downloaded;
-                        if req_start > sub_end {
-                            break;
-                        }
-
-                        let res: Result<(), anyhow::Error> = async {
-                            let mut req = client.get(&spec.stream_url);
-                            for (hk, hv) in &spec.headers {
-                                req = req.header(hk, hv);
-                            }
-                            let resp = req
-                                .header(RANGE, format!("bytes={req_start}-{sub_end}"))
-                                .send()
-                                .await?
-                                .error_for_status()?;
-
-                            let mut stream = resp.bytes_stream();
-                            loop {
-                                tokio::select! {
-                                    _ = rx.changed() => {
-                                        if *rx.borrow() {
-                                            flush_chunk_buf(&spec.file_handle, spec.file_start, &mut current_downloaded, &spec.progress, &mut write_buf)?;
-                                            return Ok(());
-                                        }
-                                    }
-                                    next_bytes = stream.next() => {
-                                        match next_bytes {
-                                            Some(Ok(bytes)) => {
-                                                let total_pending = current_downloaded + write_buf.len() as u64;
-                                                let remaining = chunk_len.saturating_sub(total_pending) as usize;
-                                                let slice = if bytes.len() > remaining {
-                                                    &bytes[..remaining]
-                                                } else {
-                                                    &bytes[..]
-                                                };
-                                                write_buf.extend_from_slice(slice);
-                                                if write_buf.len() >= WRITE_BUF_CAPACITY {
-                                                    flush_chunk_buf(&spec.file_handle, spec.file_start, &mut current_downloaded, &spec.progress, &mut write_buf)?;
-                                                }
-                                                window_bytes += slice.len() as u64;
-
-                                                let limit_kbps = speed_limit_ref.load(Ordering::Relaxed);
-                                                apply_per_thread_limit(
-                                                    limit_kbps,
-                                                    thread_count_u64,
-                                                    &mut window_start,
-                                                    &mut window_bytes,
-                                                )
-                                                .await;
-                                            }
-                                            Some(Err(e)) => {
-                                                let _ = flush_chunk_buf(&spec.file_handle, spec.file_start, &mut current_downloaded, &spec.progress, &mut write_buf);
-                                                return Err(e.into());
-                                            }
-                                            None => {
-                                                flush_chunk_buf(&spec.file_handle, spec.file_start, &mut current_downloaded, &spec.progress, &mut write_buf)?;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            Ok(())
-                        }
-                        .await;
-
-                        match res {
-                            Ok(()) => break,
-                            Err(e) => {
-                                if *rx.borrow() {
-                                    return Ok(());
-                                }
-                                if is_non_retryable_http_error(&e) {
-                                    worker_failed_flag.store(true, Ordering::Relaxed);
-                                    return Err(e);
-                                }
-                                attempt += 1;
-                                if attempt >= 5 {
-                                    worker_failed_flag.store(true, Ordering::Relaxed);
-                                    return Err(e);
-                                }
-                                tokio::time::sleep(Duration::from_millis(500 * attempt as u64)).await;
-                            }
-                        }
-                    }
-                }
-                Ok(())
-            });
-            handles.push(handle);
-        }
-
-        let mut last_total = 0u64;
-        let mut last_tick = Instant::now();
-        let mut db_tick = Instant::now();
-        let mut smoothed_speed: f64 = 0.0;
-
-        loop {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-
-            if *cancel_rx.borrow() || worker_failed.load(Ordering::Relaxed) {
-                break;
+        match self
+            .run_segmented_transfer(
+                id,
+                targets,
+                initial_segments,
+                actual_workers,
+                true,
+                Some(total_bytes),
+                cancel_rx,
+                false,
+            )
+            .await
+        {
+            Ok(TransferOutcome::Cancelled) => {
+                cleanup_part_files(&part_paths);
+                return Ok(DirectMediaOutcome::Cancelled);
             }
-
-            let all_finished = handles.iter().all(|h| h.is_finished());
-            let mut total_downloaded = 0u64;
-            let mut updated_chunks = combined_chunks.clone();
-
-            for (i, c) in updated_chunks.iter_mut().enumerate() {
-                let d = shared_chunks[i].load(Ordering::Relaxed).min(c.total_bytes());
-                c.downloaded = d;
-                c.completed = d >= c.total_bytes();
-                total_downloaded += d;
-            }
-
-            let elapsed = last_tick.elapsed().as_secs_f64().max(0.001);
-            let delta = total_downloaded.saturating_sub(last_total);
-            let instant_speed = delta as f64 / elapsed;
-            smoothed_speed = if smoothed_speed == 0.0 {
-                instant_speed
-            } else {
-                smoothed_speed * 0.65 + instant_speed * 0.35
-            };
-            let speed_bps = smoothed_speed as u64;
-            last_total = total_downloaded;
-            last_tick = Instant::now();
-
-            let eta_seconds = if speed_bps > 0 && total_bytes > total_downloaded {
-                Some((total_bytes - total_downloaded) / speed_bps)
-            } else {
-                None
-            };
-
-            {
-                let mut map = self.items.write().await;
-                if let Some(it) = map.get_mut(id) {
-                    if it.status != DownloadStatus::Downloading {
-                        break;
-                    }
-                    it.downloaded_size = total_downloaded;
-                    it.chunks = updated_chunks;
-                    it.speed_bps = speed_bps;
-                    it.eta_seconds = eta_seconds;
-
-                    if db_tick.elapsed() >= Duration::from_secs(1) {
-                        let _ = self.db.upsert_download(it);
-                        db_tick = Instant::now();
-                    }
-                    let _ = self.events.send(DownloadEvent::Updated { item: it.clone() });
-                }
-            }
-
-            if all_finished {
-                break;
-            }
-        }
-
-        if *cancel_rx.borrow() {
-            for h in handles {
-                h.abort();
-            }
-            cleanup_part_files(&part_paths);
-            return Ok(DirectMediaOutcome::Cancelled);
-        }
-
-        if worker_failed.load(Ordering::Relaxed) {
-            for h in &handles {
-                h.abort();
-            }
-            let mut first_err = None;
-            for h in handles {
-                if let Ok(Err(e)) = h.await {
-                    first_err = Some(e);
-                    break;
-                }
-            }
-            cleanup_part_files(&part_paths);
-            return Err(first_err.unwrap_or_else(|| anyhow!("Direct media worker failed")));
-        }
-
-        for h in handles {
-            match h.await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    cleanup_part_files(&part_paths);
-                    return Err(e);
-                }
-                Err(e) => {
-                    cleanup_part_files(&part_paths);
-                    return Err(anyhow!("Media worker panicked: {e}"));
-                }
+            Ok(TransferOutcome::Completed(_)) => {}
+            Err(e) => {
+                cleanup_part_files(&part_paths);
+                return Err(e);
             }
         }
 
@@ -1983,6 +2393,381 @@ mod tests {
             elapsed < Duration::from_secs(1),
             "Sparse high-offset write took too long: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn test_segment_pool_dynamic_splitting() {
+        let total = 4 * 1024 * 1024u64;
+        let chunks = build_chunks(total, 2);
+        let initial: Vec<LiveSegment> = chunks
+            .into_iter()
+            .map(|c| LiveSegment {
+                id: c.index,
+                target_idx: 0,
+                file_start: c.start,
+                file_end: c.end,
+                downloaded: 0,
+                in_flight_to: c.start,
+                active: false,
+            })
+            .collect();
+
+        // When allow_splitting is false, only initial segments can be claimed
+        let mut no_split = SegmentPool::new(initial.clone(), false);
+        let s0 = no_split.claim_or_steal().unwrap();
+        let s1 = no_split.claim_or_steal().unwrap();
+        assert_ne!(s0, s1);
+        assert!(no_split.claim_or_steal().is_none());
+
+        // When allow_splitting is true, idle workers split largest active tail cleanly
+        let mut pool = SegmentPool::new(initial, true);
+        let c0 = pool.claim_or_steal().unwrap();
+        let c1 = pool.claim_or_steal().unwrap();
+        assert_eq!(c0, 0);
+        assert_eq!(c1, 1);
+
+        // Advance segment 0's in-flight boundary to verify stealer respects it
+        let prep = pool.prepare_flush(c0, 256 * 1024).unwrap();
+        assert_eq!(prep.0, 0);
+        assert_eq!(prep.1, 256 * 1024);
+
+        let stolen = pool.claim_or_steal().unwrap();
+        assert_eq!(stolen, 2);
+        assert_eq!(pool.segments.len(), 3);
+
+        // Verify contiguous byte partition [0..total-1] with zero overlap or gap
+        let mut cursor = 0u64;
+        for seg in &pool.segments {
+            assert_eq!(seg.file_start, cursor);
+            assert!(seg.file_end >= seg.file_start);
+            assert!(seg.total_bytes() >= 256 * 1024);
+            cursor = seg.file_end + 1;
+        }
+        assert_eq!(cursor, total);
+
+        // Segments smaller than MIN_STEAL_BYTES must not be split further
+        let tiny_pool_segs = vec![LiveSegment {
+            id: 0,
+            target_idx: 0,
+            file_start: 0,
+            file_end: MIN_STEAL_BYTES - 2,
+            downloaded: 0,
+            in_flight_to: 0,
+            active: true,
+        }];
+        let mut tiny_pool = SegmentPool::new(tiny_pool_segs, true);
+        assert!(tiny_pool.claim_or_steal().is_none());
+    }
+
+    async fn spawn_test_range_server(
+        payload: Arc<Vec<u8>>,
+        throttle_slow_bytes: Option<(usize, Duration)>,
+        throttle_enabled: Arc<AtomicBool>,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let req_counter = Arc::new(AtomicUsize::new(0));
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = Arc::clone(&payload);
+                let counter = Arc::clone(&req_counter);
+                let flag = Arc::clone(&throttle_enabled);
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = socket.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    loop {
+                        let mut request_line = String::new();
+                        match reader.read_line(&mut request_line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                        if request_line.trim().is_empty() {
+                            continue;
+                        }
+                        let is_head = request_line.starts_with("HEAD ");
+                        let mut range_header: Option<String> = None;
+                        loop {
+                            let mut line = String::new();
+                            match reader.read_line(&mut line).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(_) => {
+                                    if line == "\r\n" || line == "\n" {
+                                        break;
+                                    }
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("range") {
+                                            range_header = Some(v.trim().to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        let total = data.len() as u64;
+                        let parsed_range = range_header.and_then(|val| {
+                            let spec = val.strip_prefix("bytes=")?;
+                            let (s_str, e_str) = spec.split_once('-')?;
+                            let s = s_str.parse::<u64>().ok()?;
+                            let e = if e_str.is_empty() {
+                                total - 1
+                            } else {
+                                e_str.parse::<u64>().ok()?.min(total - 1)
+                            };
+                            (s <= e && s < total).then_some((s, e))
+                        });
+
+                        let (status, start, end) = match parsed_range {
+                            Some((s, e)) => ("206 Partial Content", s, e),
+                            None => ("200 OK", 0, total - 1),
+                        };
+                        let len = end - start + 1;
+
+                        let mut resp = format!(
+                            "HTTP/1.1 {status}\r\nAccept-Ranges: bytes\r\nContent-Length: {len}\r\n"
+                        );
+                        if parsed_range.is_some() {
+                            resp.push_str(&format!("Content-Range: bytes {start}-{end}/{total}\r\n"));
+                        }
+                        resp.push_str("\r\n");
+
+                        if write_half.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        if is_head {
+                            let _ = write_half.flush().await;
+                            continue;
+                        }
+
+                        let is_first_range = !is_head
+                            && parsed_range.is_some()
+                            && start == 0
+                            && counter.fetch_add(1, Ordering::Relaxed) == 0;
+
+                        let slice = &data[start as usize..=end as usize];
+                        if let Some((chunk_sz, delay)) = throttle_slow_bytes {
+                            if flag.load(Ordering::Relaxed) && (is_first_range || !is_first_range && delay <= Duration::from_millis(20)) {
+                                // When delay > 20ms, only throttle the straggler (chunk 0);
+                                // otherwise throttle all GET requests (for pause/resume testing).
+                                let mut pos = 0;
+                                while pos < slice.len() {
+                                    let take = (slice.len() - pos).min(chunk_sz);
+                                    if write_half.write_all(&slice[pos..pos + take]).await.is_err() {
+                                        return;
+                                    }
+                                    pos += take;
+                                    tokio::time::sleep(delay).await;
+                                }
+                            } else {
+                                if write_half.write_all(slice).await.is_err() {
+                                    return;
+                                }
+                            }
+                        } else if write_half.write_all(slice).await.is_err() {
+                            return;
+                        }
+                        let _ = write_half.flush().await;
+                    }
+                });
+            }
+        });
+
+        (port, handle)
+    }
+
+    #[tokio::test]
+    async fn test_multithread_download_with_slow_straggler_work_stealing() {
+        let size = 4 * 1024 * 1024usize;
+        let payload: Vec<u8> = (0..size).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+        let payload = Arc::new(payload);
+        let throttle_flag = Arc::new(AtomicBool::new(true));
+
+        let (port, server_handle) = spawn_test_range_server(
+            Arc::clone(&payload),
+            Some((16 * 1024, Duration::from_millis(35))),
+            throttle_flag,
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.db");
+        let save_dir = dir.path().join("downloads");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        let manager = DownloadManager::new(&db_path).unwrap();
+
+        let item = manager
+            .add_download(
+                format!("http://127.0.0.1:{port}/straggler.bin"),
+                Some(save_dir.to_string_lossy().to_string()),
+                None,
+                Some(4),
+                true,
+            )
+            .await
+            .unwrap();
+
+        let mut rx = manager.subscribe();
+        let final_item = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let items = manager.list_downloads().await;
+                if let Some(current) = items.into_iter().find(|i| i.id == item.id) {
+                    if matches!(current.status, DownloadStatus::Completed | DownloadStatus::Error) {
+                        return current;
+                    }
+                }
+                let _ = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await;
+            }
+        })
+        .await
+        .expect("Straggler test timed out");
+
+        server_handle.abort();
+        assert_eq!(final_item.status, DownloadStatus::Completed, "err={:?}", final_item.error_message);
+        assert!(
+            final_item.chunks.len() > 4,
+            "Expected work-stealing to split slow chunk #0 (>4 segments), got {}",
+            final_item.chunks.len()
+        );
+        assert_eq!(final_item.sha256.as_deref(), Some(expected_sha.as_str()));
+
+        let downloaded = std::fs::read(save_dir.join(&final_item.filename)).unwrap();
+        assert_eq!(downloaded.len(), size);
+        assert_eq!(downloaded, *payload);
+    }
+
+    #[tokio::test]
+    async fn test_pause_and_resume_after_dynamic_splits() {
+        let size = 4 * 1024 * 1024usize;
+        let payload: Vec<u8> = (0..size).map(|i| ((i * 17 + 13) % 253) as u8).collect();
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+        let payload = Arc::new(payload);
+        let throttle_flag = Arc::new(AtomicBool::new(true));
+
+        let (port, server_handle) = spawn_test_range_server(
+            Arc::clone(&payload),
+            Some((32 * 1024, Duration::from_millis(15))),
+            Arc::clone(&throttle_flag),
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.db");
+        let save_dir = dir.path().join("downloads");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        let manager = DownloadManager::new(&db_path).unwrap();
+
+        let item = manager
+            .add_download(
+                format!("http://127.0.0.1:{port}/resume_test.bin"),
+                Some(save_dir.to_string_lossy().to_string()),
+                None,
+                Some(4),
+                true,
+            )
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        manager.pause_download(&item.id).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let paused_item = manager
+            .list_downloads()
+            .await
+            .into_iter()
+            .find(|i| i.id == item.id)
+            .unwrap();
+        assert_eq!(paused_item.status, DownloadStatus::Paused);
+        assert!(paused_item.downloaded_size < size as u64);
+
+        // Remove throttling and resume to completion
+        throttle_flag.store(false, Ordering::Relaxed);
+        manager.start_download(item.id.clone()).await.unwrap();
+
+        let mut rx = manager.subscribe();
+        let final_item = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let items = manager.list_downloads().await;
+                if let Some(current) = items.into_iter().find(|i| i.id == item.id) {
+                    if matches!(current.status, DownloadStatus::Completed | DownloadStatus::Error) {
+                        return current;
+                    }
+                }
+                let _ = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await;
+            }
+        })
+        .await
+        .expect("Resume test timed out");
+
+        server_handle.abort();
+        assert_eq!(final_item.status, DownloadStatus::Completed, "err={:?}", final_item.error_message);
+        assert_eq!(final_item.sha256.as_deref(), Some(expected_sha.as_str()));
+        let downloaded = std::fs::read(save_dir.join(&final_item.filename)).unwrap();
+        assert_eq!(downloaded, *payload);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_live_telegram_speed_benchmark() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("bench.db");
+        let save_dir = dir.path().join("downloads");
+        std::fs::create_dir_all(&save_dir).unwrap();
+
+        let manager = DownloadManager::new(&db_path).unwrap();
+        let url = "https://td.telegram.org/win-x64/td-setup-win-x64-7.5.3.exe".to_string();
+
+        let started = Instant::now();
+        let item = manager
+            .add_download(
+                url,
+                Some(save_dir.to_string_lossy().to_string()),
+                None,
+                Some(8),
+                true,
+            )
+            .await
+            .unwrap();
+
+        let mut rx = manager.subscribe();
+        let final_item = tokio::time::timeout(Duration::from_secs(120), async {
+            loop {
+                let items = manager.list_downloads().await;
+                if let Some(current) = items.into_iter().find(|i| i.id == item.id) {
+                    if matches!(current.status, DownloadStatus::Completed | DownloadStatus::Error) {
+                        return current;
+                    }
+                }
+                let _ = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await;
+            }
+        })
+        .await
+        .expect("Live Telegram benchmark timed out");
+
+        let elapsed = started.elapsed().as_secs_f64();
+        let size = final_item.downloaded_size;
+        let mb_s = (size as f64 / (1024.0 * 1024.0)) / elapsed;
+        println!(
+            "Live Telegram benchmark (8 workers): status={:?}, size={}, segments={}, elapsed={:.2}s, avg={:.2} MB/s, sha256={:?}, err={:?}",
+            final_item.status,
+            size,
+            final_item.chunks.len(),
+            elapsed,
+            mb_s,
+            final_item.sha256,
+            final_item.error_message
+        );
+
+        assert_eq!(final_item.status, DownloadStatus::Completed);
+        assert_eq!(size, 70_535_400);
+        assert!(final_item.sha256.is_some());
     }
 
     #[tokio::test]
