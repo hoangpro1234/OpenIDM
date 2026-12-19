@@ -2,6 +2,17 @@
 
 Tất cả các thay đổi quan trọng của **OpenIDM** được ghi nhận tại đây theo từng phiên bản.
 
+## [v0.1.3] - 2026-12-19
+
+### Sửa lỗi / Fixed
+- **Không tự bắt link CDN có chữ ký & mô hình AI từ Clipboard:** Sửa bộ lọc `looks_like_downloadable_url` để nhận diện chính xác các đường dẫn hiện đại không có đuôi file trực tiếp ở phần path (như HuggingFace Xet/LFS, AWS S3, CloudFront, GitHub Releases/`objects.githubusercontent.com`, Civitai, Google Drive) dựa vào endpoint tải trực tiếp và tham số `response-content-disposition` / `content-disposition` / `filename` / `download=1`.
+- **Nút *Add URL* và *Tasks* không tự điền link sẵn có:** Khi mở hộp thoại thêm link, OpenIDM nay tự đọc và điền sẵn mọi URL `http://`/`https://` đang có trong clipboard giống IDM.
+- **Không cập nhật URL khi copy link mới lúc cửa sổ đang mở:** Sửa `AddDownloadModal` để đồng bộ lại ô nhập URL, tên file, thư mục và ép kiểm tra (`probe`) ngay khi nhận link mới từ clipboard hoặc extension.
+- **Copy lại cùng 1 link hoặc khóa clipboard thoáng qua trên Windows:** Chuyển sang theo dõi thay đổi clipboard bằng Win32 `GetClipboardSequenceNumber()` (chu kỳ 300ms, chỉ mở clipboard khi thực sự có thay đổi và tự thử lại khi bị khóa tạm).
+
+### Tính năng mới & Cải tiến / Added & Improved
+- **Mở rộng danh sách định dạng tải tự động:** Bổ sung đầy đủ các đuôi file AI/ML và dữ liệu/ứng dụng phổ biến (`.safetensors`, `.gguf`, `.ggml`, `.ckpt`, `.pt`, `.pth`, `.onnx`, `.pkl`, `.whl`, `.zst`, `.lz4`, `.tgz`, `.img`, `.vhd`, `.vhdx`, `.msixbundle`, `.xapk`, `.torrent`, `.parquet`, `.blend`, `.glb`, v.v.).
+
 ## [v0.1.2] - 2026-12-18
 
 ### Sửa lỗi / Fixed

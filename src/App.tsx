@@ -79,13 +79,13 @@ export function App() {
   const [showAboutModal, setShowAboutModal] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
-  const [appVersion, setAppVersion] = useState("0.1.2");
+  const [appVersion, setAppVersion] = useState("0.1.3");
 
   async function refreshAll(): Promise<AppSettings> {
     const [list, cfg, ver] = await Promise.all([
       invoke<DownloadItem[]>("list_downloads"),
       invoke<AppSettings>("get_settings"),
-      invoke<string>("get_app_version").catch(() => "0.1.2"),
+      invoke<string>("get_app_version").catch(() => "0.1.3"),
     ]);
     setDownloads(list);
     setSettings(cfg);
@@ -276,6 +276,12 @@ export function App() {
     setExtPathCopied(p);
   }
 
+  async function openAddModalFromClipboard() {
+    const clipUrl = await invoke<string | null>("read_clipboard_url").catch(() => null);
+    setCapturedUrl(clipUrl ?? "");
+    setShowAddModal(true);
+  }
+
   async function handleAdded(createdId?: string, startedNow?: boolean) {
     await refreshAll();
     if (createdId && startedNow) {
@@ -298,7 +304,7 @@ export function App() {
       {/* Menu Bar */}
       <div className="menubar">
         <div className="menubar-items">
-          <button className="menu-btn" onClick={() => setShowAddModal(true)}>
+          <button className="menu-btn" onClick={openAddModalFromClipboard}>
             Tasks
           </button>
           <button
@@ -361,7 +367,7 @@ export function App() {
 
       {/* Toolbar */}
       <div className="toolbar">
-        <button className="tool-btn" onClick={() => setShowAddModal(true)}>
+        <button className="tool-btn" onClick={openAddModalFromClipboard}>
           <PlusCircle size={20} color="#16a34a" />
           <span>Add URL</span>
         </button>

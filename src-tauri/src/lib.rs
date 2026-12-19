@@ -31,24 +31,149 @@ struct IpcDownloadRequest {
 }
 
 const DOWNLOADABLE_EXTS: &[&str] = &[
-    ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".iso", ".exe", ".msi", ".msix",
-    ".apk", ".dmg", ".deb", ".rpm", ".mp4", ".mkv", ".avi", ".mov", ".webm", ".m3u8", ".mp3",
-    ".flac", ".wav", ".aac", ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".bin",
+    // Archives & disk images
+    ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".lz4", ".iso", ".img",
+    ".cab", ".vhd", ".vhdx",
+    // Programs & installers
+    ".exe", ".msi", ".msix", ".msixbundle", ".appx", ".apk", ".xapk", ".dmg", ".pkg", ".deb",
+    ".rpm", ".appimage", ".jar", ".whl", ".dll",
+    // AI/ML models, binary & data files
+    ".safetensors", ".gguf", ".ggml", ".ckpt", ".pt", ".pth", ".onnx", ".pkl", ".model",
+    ".weights", ".bin", ".dat", ".parquet", ".sqlite", ".db", ".torrent",
+    // Video
+    ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".m3u8", ".ts",
+    // Audio
+    ".mp3", ".flac", ".wav", ".aac", ".m4a", ".ogg", ".opus", ".wma",
+    // Documents & 3D/design assets
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".epub", ".mobi", ".csv", ".psd",
+    ".blend", ".fbx", ".glb",
 ];
 
-fn looks_like_downloadable_url(text: &str) -> bool {
+fn extract_http_url(text: &str) -> Option<String> {
     let trimmed = text.trim();
-    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
-        return false;
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
     }
-    if trimmed.contains('\n') || trimmed.contains(' ') {
-        return false;
+    let after_scheme = if trimmed
+        .get(..7)
+        .map_or(false, |p| p.eq_ignore_ascii_case("http://"))
+    {
+        &trimmed[7..]
+    } else if trimmed
+        .get(..8)
+        .map_or(false, |p| p.eq_ignore_ascii_case("https://"))
+    {
+        &trimmed[8..]
+    } else {
+        return None;
+    };
+    let host = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() {
+        return None;
     }
-    if is_media_page_url(trimmed) {
+    Some(trimmed.to_string())
+}
+
+fn value_has_downloadable_ext(raw_val: &str) -> bool {
+    let mut v = raw_val.trim();
+    if let Some((_, after_enc)) = v.split_once("%27%27") {
+        v = after_enc;
+    } else if let Some((_, after_enc)) = v.split_once("''") {
+        v = after_enc;
+    }
+    let v = v.split("%3b").next().unwrap_or(v);
+    let v = v.split(';').next().unwrap_or(v);
+    let cleaned = v
+        .replace("%22", "")
+        .trim_matches(|c: char| c == '"' || c == '\'' || c == '+' || c.is_whitespace())
+        .to_string();
+    DOWNLOADABLE_EXTS.iter().any(|ext| cleaned.ends_with(ext))
+}
+
+fn looks_like_downloadable_url(text: &str) -> bool {
+    let Some(url) = extract_http_url(text) else {
+        return false;
+    };
+    if is_media_page_url(&url) {
         return true;
     }
-    let lower = trimmed.split('?').next().unwrap_or(trimmed).to_ascii_lowercase();
-    DOWNLOADABLE_EXTS.iter().any(|ext| lower.ends_with(ext))
+    let no_frag = url.split('#').next().unwrap_or(&url);
+    let (base, query_opt) = match no_frag.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (no_frag, None),
+    };
+    let base_lower = base.to_ascii_lowercase();
+
+    if DOWNLOADABLE_EXTS.iter().any(|ext| base_lower.ends_with(ext)) {
+        return true;
+    }
+
+    if base_lower.contains("/releases/download/")
+        || base_lower.contains("/api/download/")
+        || (base_lower.contains("huggingface.co/") && base_lower.contains("/resolve/"))
+        || base_lower.contains("cdn.hf.co/")
+        || base_lower.contains("xethub.hf.co/")
+        || base_lower.contains("objects.githubusercontent.com/")
+        || base_lower.contains("drive.usercontent.google.com/download")
+        || base_lower.contains("drive.google.com/uc")
+    {
+        return true;
+    }
+
+    if let Some(query) = query_opt {
+        let query_lower = query.to_ascii_lowercase();
+        if query_lower.contains("response-content-disposition=")
+            || query_lower.contains("content-disposition=")
+        {
+            return true;
+        }
+        for kv in query_lower.split('&') {
+            if matches!(
+                kv,
+                "download=1" | "download=true" | "export=download" | "attachment=1" | "attachment=true"
+            ) {
+                return true;
+            }
+            if let Some((k, v)) = kv.split_once('=') {
+                if matches!(k, "filename" | "filename*" | "file" | "name")
+                    && value_has_downloadable_ext(v)
+                {
+                    return true;
+                }
+            }
+            if let Some(idx) = kv.find("filename*=").or_else(|| kv.find("filename=")) {
+                let val_start = if kv[idx..].starts_with("filename*=") {
+                    idx + 10
+                } else {
+                    idx + 9
+                };
+                if value_has_downloadable_ext(&kv[val_start..]) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+#[cfg(windows)]
+fn clipboard_sequence_number() -> u32 {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetClipboardSequenceNumber() -> u32;
+    }
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+#[tauri::command]
+async fn read_clipboard_url() -> Result<Option<String>, String> {
+    let text = tokio::task::spawn_blocking(|| {
+        Clipboard::new().and_then(|mut c| c.get_text()).ok()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(text.and_then(|t| extract_http_url(&t)))
 }
 
 #[tauri::command]
@@ -382,29 +507,79 @@ pub fn run() {
             let mgr_clip = Arc::clone(&manager);
             let handle_clip = app_handle.clone();
             tauri::async_runtime::spawn(async move {
-                let mut last_seen = Clipboard::new()
-                    .and_then(|mut c| c.get_text())
-                    .unwrap_or_default();
+                #[cfg(windows)]
+                {
+                    let mut last_seq = clipboard_sequence_number();
+                    let mut lock_retries: u8 = 0;
 
-                loop {
-                    tokio::time::sleep(Duration::from_millis(750)).await;
-                    let enabled = mgr_clip.get_settings().await.clipboard_monitor;
-                    if !enabled {
-                        continue;
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        let enabled = mgr_clip.get_settings().await.clipboard_monitor;
+                        if !enabled {
+                            last_seq = clipboard_sequence_number();
+                            lock_retries = 0;
+                            continue;
+                        }
+                        let seq = clipboard_sequence_number();
+                        if seq == last_seq {
+                            continue;
+                        }
+
+                        let read_res = tokio::task::spawn_blocking(|| {
+                            Clipboard::new().and_then(|mut c| c.get_text())
+                        })
+                        .await;
+
+                        match read_res {
+                            Ok(Ok(text)) => {
+                                last_seq = seq;
+                                lock_retries = 0;
+                                if looks_like_downloadable_url(&text) {
+                                    let _ = handle_clip.emit("capture-url", text.trim());
+                                    bring_main_to_front(&handle_clip);
+                                }
+                            }
+                            Ok(Err(arboard::Error::ContentNotAvailable)) => {
+                                last_seq = seq;
+                                lock_retries = 0;
+                            }
+                            _ => {
+                                lock_retries = lock_retries.saturating_add(1);
+                                if lock_retries >= 4 {
+                                    last_seq = seq;
+                                    lock_retries = 0;
+                                }
+                            }
+                        }
                     }
-                    let current = tokio::task::spawn_blocking(|| {
-                        Clipboard::new().and_then(|mut c| c.get_text()).ok()
-                    })
-                    .await
-                    .ok()
-                    .flatten();
+                }
+                #[cfg(not(windows))]
+                {
+                    let mut last_seen = Clipboard::new()
+                        .and_then(|mut c| c.get_text())
+                        .unwrap_or_default();
 
-                    if let Some(text) = current {
-                        if text != last_seen {
-                            last_seen = text.clone();
-                            if looks_like_downloadable_url(&text) {
-                                let _ = handle_clip.emit("capture-url", text.trim());
-                                bring_main_to_front(&handle_clip);
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(750)).await;
+                        let enabled = mgr_clip.get_settings().await.clipboard_monitor;
+                        if !enabled {
+                            continue;
+                        }
+                        let current = tokio::task::spawn_blocking(|| {
+                            Clipboard::new().and_then(|mut c| c.get_text()).ok()
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+
+                        if let Some(text) = current {
+                            let trimmed = text.trim().to_string();
+                            if trimmed != last_seen {
+                                last_seen = trimmed.clone();
+                                if looks_like_downloadable_url(&trimmed) {
+                                    let _ = handle_clip.emit("capture-url", trimmed);
+                                    bring_main_to_front(&handle_clip);
+                                }
                             }
                         }
                     }
@@ -534,7 +709,84 @@ pub fn run() {
             open_url,
             quit_app,
             get_app_version,
+            read_clipboard_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running OpenIDM");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_http_url() {
+        assert_eq!(
+            extract_http_url("  https://example.com/file.zip  "),
+            Some("https://example.com/file.zip".to_string())
+        );
+        assert_eq!(
+            extract_http_url("HTTP://example.com/path?a=1"),
+            Some("HTTP://example.com/path?a=1".to_string())
+        );
+        assert_eq!(extract_http_url("not a url"), None);
+        assert_eq!(extract_http_url("https://example.com/a\nhttps://b.com"), None);
+        assert_eq!(extract_http_url("https://"), None);
+        assert_eq!(extract_http_url("   "), None);
+    }
+
+    #[test]
+    fn test_looks_like_downloadable_url_accepts_signed_cdn_and_ai_links() {
+        let hf_xet = "https://us.aws.cdn.hf.co/xet-bridge-us/689c0681f1f73d6352ecfd1a/2ff145adf6580541f4bee2f126a8694dc224b09c22aa07f910ec357d3a7dcb77?xip=Iids1GSNIk8&response-content-disposition=inline%3B+filename*%3DUTF-8%27%27model.safetensors%3B+filename%3D%22model.safetensors%22%3B&Signature=abc";
+        assert!(looks_like_downloadable_url(hf_xet));
+        assert!(looks_like_downloadable_url(
+            "https://huggingface.co/owner/repo/resolve/main/model.gguf"
+        ));
+        assert!(looks_like_downloadable_url(
+            "https://civitai.com/api/download/models/123456"
+        ));
+        assert!(looks_like_downloadable_url(
+            "https://github.com/hoangpro1234/OpenIDM/releases/download/v0.1.2/OpenIDM_0.1.2_x64-setup.exe"
+        ));
+        assert!(looks_like_downloadable_url(
+            "https://objects.githubusercontent.com/github-production-release-asset-2e65be/123?X-Amz-Signature=abc"
+        ));
+        assert!(looks_like_downloadable_url(
+            "https://drive.usercontent.google.com/download?id=123&export=download"
+        ));
+        assert!(looks_like_downloadable_url("https://example.com/weights.safetensors?v=1"));
+        assert!(looks_like_downloadable_url("https://example.com/llm.gguf"));
+        assert!(looks_like_downloadable_url("https://example.com/sd.ckpt"));
+        assert!(looks_like_downloadable_url("https://example.com/archive.zip?token=xyz"));
+        assert!(looks_like_downloadable_url("https://example.com/setup.exe"));
+        assert!(looks_like_downloadable_url("https://example.com/clip.mp4#t=10"));
+        assert!(looks_like_downloadable_url("https://www.youtube.com/watch?v=abc123"));
+        assert!(looks_like_downloadable_url("https://www.youtube.com/shorts/abc123"));
+        assert!(looks_like_downloadable_url(
+            "https://cdn.example.com/blob?download=1"
+        ));
+        assert!(looks_like_downloadable_url(
+            "https://cdn.example.com/get?file=model.onnx"
+        ));
+    }
+
+    #[test]
+    fn test_looks_like_downloadable_url_rejects_normal_pages() {
+        assert!(!looks_like_downloadable_url(
+            "https://github.com/hoangpro1234/OpenIDM"
+        ));
+        assert!(!looks_like_downloadable_url(
+            "https://huggingface.co/black-forest-labs/FLUX.1-dev"
+        ));
+        assert!(!looks_like_downloadable_url(
+            "https://www.google.com/search?q=test"
+        ));
+        assert!(!looks_like_downloadable_url(
+            "https://example.com/page.html"
+        ));
+        assert!(!looks_like_downloadable_url("plain text hello"));
+        assert!(!looks_like_downloadable_url(
+            "https://example.com/a.zip\nhttps://example.com/b.zip"
+        ));
+    }
 }

@@ -79,12 +79,15 @@ export function AddDownloadModal({ settings, initialUrl = "", onClose, onAdded }
 
   useEffect(() => {
     if (initialUrl) {
-      handleProbe(initialUrl);
+      setUrl(initialUrl);
+      setFilename("");
+      setCustomDirChosen(false);
+      handleProbe(initialUrl, true);
     }
   }, [initialUrl]);
 
-  async function handleProbe(targetUrl = url) {
-    if (probing) return;
+  async function handleProbe(targetUrl = url, force = false) {
+    if (probing && !force) return;
     const trimmed = targetUrl.trim();
     if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
       return;
