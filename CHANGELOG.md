@@ -2,6 +2,16 @@
 
 Tất cả các thay đổi quan trọng của **OpenIDM** được ghi nhận tại đây theo từng phiên bản.
 
+## [v0.1.5] - 2026-12-19
+
+### Sửa lỗi / Fixed
+- **Lỗi `Google Drive - Quota exceeded` dù trình duyệt đã đăng nhập:** Extension Chrome/Edge trước đó chưa gửi kèm `Cookie` và `Referer` của phiên đăng nhập sang OpenIDM, khiến OpenIDM tải ẩn danh và dễ dính giới hạn quota của Google Drive (hoặc lỗi tải từ các trang cần đăng nhập).
+- **Cắt cụt dữ liệu POST lớn từ Extension (`127.0.0.1:47392`):** Thay thế lệnh đọc đơn `16 KiB` bằng hàm `read_http_request_head_and_body` đọc đúng theo `Content-Length` xuyên qua nhiều gói TCP (hỗ trợ tối đa `256 KiB`), tránh làm hỏng chuỗi Cookie dài.
+
+### Tính năng mới & Cải tiến / Added & Improved
+- **Chuyển tiếp `Cookie`, `Referer` & `User-Agent` chỉ lưu trên RAM:** Extension Chrome/Edge bổ sung quyền `cookies` để gửi header phiên tải về OpenIDM (dùng `item.finalUrl || item.url` và hỗ trợ cả cửa sổ ẩn danh). Header chỉ được giữ tạm trong RAM (TTL 15 phút, không bao giờ ghi xuống SQLite) và tự động xóa sạch ngay khi tải xong hoặc xóa mục tải.
+- **Thông báo hướng dẫn rõ ràng khi gặp Quota exceeded:** Bổ sung gợi ý tải lại extension (*Reload*) hoặc tạo bản sao vào Google Drive cá nhân khi gặp giới hạn lượt tải 24h của Google.
+
 ## [v0.1.4] - 2026-12-19
 
 ### Sửa lỗi / Fixed

@@ -9,40 +9,76 @@ chrome.runtime.onInstalled.addListener(() => {
   });
 });
 
-chrome.contextMenus.onClicked.addListener((info) => {
+chrome.contextMenus.onClicked.addListener(async (info) => {
   const url = info.linkUrl || info.srcUrl || info.pageUrl;
   if (!url) return;
-  sendToOpenIDM(url, null, info.pageUrl || null);
+  const cookie = await getCookieHeader(url, false);
+  sendToOpenIDM(url, null, info.pageUrl || null, cookie, navigator.userAgent);
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg && msg.type === "OPENIDM_DOWNLOAD" && msg.url) {
-    sendToOpenIDM(msg.url, msg.filename || null, msg.referrer || null).then((ok) => {
-      sendResponse({ ok });
+    getCookieHeader(msg.url, false).then((cookie) => {
+      sendToOpenIDM(
+        msg.url,
+        msg.filename || null,
+        msg.referrer || null,
+        cookie,
+        navigator.userAgent
+      ).then((ok) => {
+        sendResponse({ ok });
+      });
     });
     return true;
   }
 });
 
-chrome.downloads.onCreated.addListener((item) => {
-  if (!item.url || item.url.startsWith("blob:") || item.url.startsWith("data:")) {
+chrome.downloads.onCreated.addListener(async (item) => {
+  const targetUrl = item.finalUrl || item.url;
+  if (!targetUrl || targetUrl.startsWith("blob:") || targetUrl.startsWith("data:")) {
     return;
   }
-  sendToOpenIDM(item.url, item.filename || null, item.referrer || null).then((ok) => {
-    if (ok) {
-      chrome.downloads.cancel(item.id, () => {
-        chrome.downloads.erase({ id: item.id });
-      });
-    }
-  });
+  const cookie = await getCookieHeader(targetUrl, Boolean(item.incognito));
+  const ok = await sendToOpenIDM(
+    targetUrl,
+    item.filename || null,
+    item.referrer || null,
+    cookie,
+    navigator.userAgent
+  );
+  if (ok) {
+    chrome.downloads.cancel(item.id, () => {
+      chrome.downloads.erase({ id: item.id });
+    });
+  }
 });
 
-async function sendToOpenIDM(url, filename, referrer) {
+async function getCookieHeader(url, incognito = false) {
+  try {
+    if (!chrome.cookies || !chrome.cookies.getAll) return null;
+    if (!url.startsWith("http://") && !url.startsWith("https://")) return null;
+    let storeId = undefined;
+    if (incognito && chrome.cookies.getAllCookieStores) {
+      const stores = await chrome.cookies.getAllCookieStores();
+      const incStore = stores.find((s) => s.id !== "0");
+      if (incStore) storeId = incStore.id;
+    }
+    const query = storeId ? { url, storeId } : { url };
+    const cookies = await chrome.cookies.getAll(query);
+    if (!cookies || cookies.length === 0) return null;
+    return cookies.map((c) => `${c.name}=${c.value}`).join("; ");
+  } catch (_) {
+    return null;
+  }
+}
+
+async function sendToOpenIDM(url, filename, referrer, cookie = null, userAgent = null) {
+  const payload = { action: "download", url, filename, referrer, cookie, userAgent };
   try {
     const res = await fetch(LOCAL_HTTP_URL, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "download", url, filename, referrer })
+      body: JSON.stringify(payload)
     });
     if (res.ok) return true;
   } catch (_) {
@@ -52,7 +88,7 @@ async function sendToOpenIDM(url, filename, referrer) {
   return new Promise((resolve) => {
     chrome.runtime.sendNativeMessage(
       HOST_NAME,
-      { action: "download", url, filename, referrer },
+      payload,
       (response) => {
         if (chrome.runtime.lastError) {
           resolve(false);

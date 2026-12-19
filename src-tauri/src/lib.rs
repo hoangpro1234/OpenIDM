@@ -28,6 +28,82 @@ struct IpcDownloadRequest {
     action: Option<String>,
     url: Option<String>,
     filename: Option<String>,
+    referrer: Option<String>,
+    cookie: Option<String>,
+    #[serde(rename = "userAgent", alias = "user_agent")]
+    user_agent: Option<String>,
+}
+
+const MAX_LOCAL_HTTP_HEAD_BYTES: usize = 16 * 1024;
+const MAX_LOCAL_HTTP_BODY_BYTES: usize = 256 * 1024;
+
+fn extract_ipc_headers(req: &IpcDownloadRequest) -> Vec<(String, String)> {
+    let mut headers = Vec::new();
+    if let Some(c) = req.cookie.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        headers.push(("cookie".to_string(), c.to_string()));
+    }
+    if let Some(r) = req.referrer.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        headers.push(("referer".to_string(), r.to_string()));
+    }
+    if let Some(ua) = req.user_agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        headers.push(("user-agent".to_string(), ua.to_string()));
+    }
+    headers
+}
+
+async fn read_http_request_head_and_body<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<(String, Vec<u8>)> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+
+    let head_end = loop {
+        let n = reader.read(&mut tmp).await?;
+        if n == 0 {
+            return Ok((String::from_utf8_lossy(&buf).into_owned(), Vec::new()));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if buf.len() >= MAX_LOCAL_HTTP_HEAD_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP header too large",
+            ));
+        }
+    };
+
+    let head_str = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let content_length = head_str
+        .lines()
+        .skip(1)
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                v.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0)
+        .min(MAX_LOCAL_HTTP_BODY_BYTES);
+
+    let mut body = buf[head_end + 4..].to_vec();
+    if body.len() > content_length {
+        body.truncate(content_length);
+    }
+    while body.len() < content_length {
+        let remaining = content_length - body.len();
+        let read_cap = remaining.min(tmp.len());
+        let n = reader.read(&mut tmp[..read_cap]).await?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+
+    Ok((head_str, body))
 }
 
 const DOWNLOADABLE_EXTS: &[&str] = &[
@@ -601,7 +677,11 @@ pub fn run() {
                                 if reader.read_line(&mut line).await.is_ok() {
                                     if let Ok(req) = serde_json::from_str::<IpcDownloadRequest>(&line) {
                                         if req.action.as_deref() == Some("download") {
-                                            if let Some(url) = req.url {
+                                            if let Some(url) = req.url.clone() {
+                                                let headers = extract_ipc_headers(&req);
+                                                if !headers.is_empty() {
+                                                    mgr.register_url_headers(&url, headers).await;
+                                                }
                                                 let _ = mgr
                                                     .add_download(url, None, req.filename, None, true)
                                                     .await;
@@ -617,31 +697,35 @@ pub fn run() {
             });
 
             // Zero-config Local HTTP listener on 127.0.0.1:47392 for Browser Extension
+            let mgr_http = Arc::clone(&manager);
             let handle_http = app_handle.clone();
             tauri::async_runtime::spawn(async move {
                 if let Ok(listener) = TcpListener::bind("127.0.0.1:47392").await {
                     loop {
                         if let Ok((mut stream, _)) = listener.accept().await {
+                            let mgr = Arc::clone(&mgr_http);
                             let h = handle_http.clone();
                             tokio::spawn(async move {
-                                let mut buf = vec![0u8; 16384];
-                                if let Ok(n) = stream.read(&mut buf).await {
-                                    let req_str = String::from_utf8_lossy(&buf[..n]);
-                                    if req_str.starts_with("OPTIONS ") {
+                                if let Ok((head_str, body_bytes)) =
+                                    read_http_request_head_and_body(&mut stream).await
+                                {
+                                    if head_str.starts_with("OPTIONS ") {
                                         let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\n\r\n";
                                         let _ = stream.write_all(resp.as_bytes()).await;
                                         return;
                                     }
-                                    if let Some(body_idx) = req_str.find("\r\n\r\n") {
-                                        let body = req_str[body_idx + 4..].trim();
-                                        if let Ok(req) = serde_json::from_str::<IpcDownloadRequest>(body) {
-                                            if req.action.as_deref() == Some("show") {
-                                                bring_main_to_front(&h);
-                                            } else if req.action.as_deref() != Some("prefetch") {
-                                                if let Some(url) = req.url {
-                                                    let _ = h.emit("capture-url", url);
-                                                    bring_main_to_front(&h);
+                                    let body = String::from_utf8_lossy(&body_bytes);
+                                    if let Ok(req) = serde_json::from_str::<IpcDownloadRequest>(body.trim()) {
+                                        if req.action.as_deref() == Some("show") {
+                                            bring_main_to_front(&h);
+                                        } else if req.action.as_deref() != Some("prefetch") {
+                                            if let Some(url) = req.url.clone() {
+                                                let headers = extract_ipc_headers(&req);
+                                                if !headers.is_empty() {
+                                                    mgr.register_url_headers(&url, headers).await;
                                                 }
+                                                let _ = h.emit("capture-url", url);
+                                                bring_main_to_front(&h);
                                             }
                                         }
                                     }
@@ -788,5 +872,62 @@ mod tests {
         assert!(!looks_like_downloadable_url(
             "https://example.com/a.zip\nhttps://example.com/b.zip"
         ));
+    }
+
+    #[test]
+    fn test_extract_ipc_headers() {
+        let req = IpcDownloadRequest {
+            action: Some("download".to_string()),
+            url: Some("https://drive.usercontent.google.com/download?id=123".to_string()),
+            filename: None,
+            referrer: Some("  https://drive.google.com/  ".to_string()),
+            cookie: Some("SID=abc; HSID=def".to_string()),
+            user_agent: Some("  Mozilla/5.0 Chrome/134.0  ".to_string()),
+        };
+        let headers = extract_ipc_headers(&req);
+        assert_eq!(
+            headers,
+            vec![
+                ("cookie".to_string(), "SID=abc; HSID=def".to_string()),
+                ("referer".to_string(), "https://drive.google.com/".to_string()),
+                ("user-agent".to_string(), "Mozilla/5.0 Chrome/134.0".to_string()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_http_request_head_and_body_handles_large_split_payload() {
+        let big_cookie = "a=1; ".repeat(4800); // ~24 KiB
+        let body = serde_json::json!({
+            "action": "download",
+            "url": "https://example.com/file.bin",
+            "cookie": big_cookie,
+        })
+        .to_string();
+        let head = format!(
+            "POST /download HTTP/1.1\r\nHost: 127.0.0.1:47392\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+
+        let expected_len = body.len();
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let write_task = tokio::spawn(async move {
+            let split_at = head.len() / 2;
+            client.write_all(&head.as_bytes()[..split_at]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            client.write_all(&head.as_bytes()[split_at..]).await.unwrap();
+            for chunk in body.as_bytes().chunks(3000) {
+                client.write_all(chunk).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            client.shutdown().await.unwrap();
+        });
+
+        let (parsed_head, parsed_body) = read_http_request_head_and_body(&mut server).await.unwrap();
+        write_task.await.unwrap();
+        assert!(parsed_head.starts_with("POST /download HTTP/1.1"));
+        assert_eq!(parsed_body.len(), expected_len);
+        let req: IpcDownloadRequest = serde_json::from_slice(&parsed_body).unwrap();
+        assert_eq!(req.cookie.as_deref(), Some(big_cookie.as_str()));
     }
 }

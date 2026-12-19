@@ -1,15 +1,18 @@
 {
   "manifest_version": 3,
   "name": "OpenIDM Integration Module",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Capture downloads and YouTube videos from Chrome/Edge and send them to OpenIDM.",
   "permissions": [
     "downloads",
     "contextMenus",
-    "nativeMessaging"
+    "nativeMessaging",
+    "cookies"
   ],
   "host_permissions": [
-    "http://127.0.0.1:47392/*"
+    "http://127.0.0.1:47392/*",
+    "http://*/*",
+    "https://*/*"
   ],
   "background": {
     "service_worker": "background.js"

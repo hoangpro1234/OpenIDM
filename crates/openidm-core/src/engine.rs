@@ -32,6 +32,7 @@ const CHUNK_SEND_TIMEOUT: Duration = Duration::from_secs(15);
 const CHUNK_READ_TIMEOUT: Duration = Duration::from_secs(12);
 const WRITE_FLUSH_INTERVAL: Duration = Duration::from_millis(300);
 const MAX_SEGMENT_RETRIES: u32 = 8;
+const URL_HEADER_TTL: Duration = Duration::from_secs(15 * 60);
 
 pub fn build_chunks(total_size: u64, requested_threads: usize) -> Vec<ChunkState> {
     if total_size == 0 {
@@ -760,11 +761,55 @@ fn parse_content_range_total(header_val: &str) -> Option<u64> {
     header_val.split('/').nth(1)?.trim().parse::<u64>().ok()
 }
 
+fn sanitize_extra_headers(headers: Vec<(String, String)>) -> Vec<(String, String)> {
+    headers
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            if key.is_empty() || val.is_empty() {
+                return None;
+            }
+            if matches!(
+                key.as_str(),
+                "host" | "range" | "content-length" | "accept-encoding" | "connection"
+            ) {
+                return None;
+            }
+            Some((key, val))
+        })
+        .collect()
+}
+
+fn to_reqwest_headers(headers: &[(String, String)]) -> Vec<(HeaderName, HeaderValue)> {
+    headers
+        .iter()
+        .filter_map(|(k, v)| {
+            let hn = HeaderName::from_bytes(k.as_bytes()).ok()?;
+            let hv = HeaderValue::from_str(v).ok()?;
+            Some((hn, hv))
+        })
+        .collect()
+}
+
+fn format_html_interstitial_error(title: Option<String>) -> String {
+    let label = title.unwrap_or_else(|| "HTML response".to_string());
+    if label.to_ascii_lowercase().contains("quota exceeded") {
+        format!(
+            "Server returned an HTML page instead of the file ({label}) — Try reloading the OpenIDM browser extension so your signed-in session cookies are forwarded, or make a copy of the file in your Google Drive."
+        )
+    } else {
+        format!("Server returned an HTML page instead of the file ({label})")
+    }
+}
+
 pub struct DownloadManager {
     db: Arc<Database>,
     items: Arc<RwLock<HashMap<String, DownloadItem>>>,
     active_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     media_specs: Arc<Mutex<HashMap<String, (String, bool)>>>,
+    url_headers: Arc<Mutex<HashMap<String, (Instant, Vec<(String, String)>)>>>,
+    download_headers: Arc<Mutex<HashMap<String, Vec<(String, String)>>>>,
     settings: Arc<RwLock<AppSettings>>,
     speed_limit_kbps: Arc<AtomicU64>,
     events: broadcast::Sender<DownloadEvent>,
@@ -817,12 +862,42 @@ impl DownloadManager {
             items: Arc::new(RwLock::new(map)),
             active_cancels: Arc::new(Mutex::new(HashMap::new())),
             media_specs: Arc::new(Mutex::new(HashMap::new())),
+            url_headers: Arc::new(Mutex::new(HashMap::new())),
+            download_headers: Arc::new(Mutex::new(HashMap::new())),
             settings: Arc::new(RwLock::new(settings)),
             speed_limit_kbps: Arc::new(AtomicU64::new(initial_speed_limit)),
             events,
             client,
             chunk_client,
         }))
+    }
+
+    pub async fn register_url_headers(&self, url: &str, headers: Vec<(String, String)>) {
+        let cleaned = sanitize_extra_headers(headers);
+        if cleaned.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let raw_key = url.trim().to_string();
+        let norm_key = normalize_google_drive_url(&raw_key);
+        let mut map = self.url_headers.lock().await;
+        map.retain(|_, (ts, _)| now.duration_since(*ts) <= URL_HEADER_TTL);
+        map.insert(raw_key, (now, cleaned.clone()));
+        if norm_key != url.trim() {
+            map.insert(norm_key, (now, cleaned));
+        }
+    }
+
+    async fn lookup_url_headers(&self, url: &str) -> Vec<(String, String)> {
+        let now = Instant::now();
+        let raw_key = url.trim().to_string();
+        let norm_key = normalize_google_drive_url(&raw_key);
+        let mut map = self.url_headers.lock().await;
+        map.retain(|_, (ts, _)| now.duration_since(*ts) <= URL_HEADER_TTL);
+        map.get(&raw_key)
+            .or_else(|| map.get(&norm_key))
+            .map(|(_, h)| h.clone())
+            .unwrap_or_default()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<DownloadEvent> {
@@ -850,13 +925,19 @@ impl DownloadManager {
 
     pub async fn probe_url(&self, url: &str) -> Result<UrlProbeResult> {
         let normalized = normalize_google_drive_url(url);
+        let extra_raw = self.lookup_url_headers(url).await;
+        let extra = to_reqwest_headers(&extra_raw);
         let mut total_size: Option<u64> = None;
         let mut supports_range = false;
         let mut content_disposition: Option<String> = None;
         let mut content_type: Option<String> = None;
         let mut final_url = normalized.clone();
 
-        if let Ok(resp) = self.client.head(&normalized).send().await {
+        let mut head_req = self.client.head(&normalized);
+        for (hk, hv) in &extra {
+            head_req = head_req.header(hk, hv);
+        }
+        if let Ok(resp) = head_req.send().await {
             if resp.status().is_success() {
                 final_url = resp.url().to_string();
                 let headers = resp.headers();
@@ -889,13 +970,11 @@ impl DownloadManager {
             || !supports_range
             || is_html_content_type(content_type.as_deref())
         {
-            if let Ok(resp) = self
-                .client
-                .get(&final_url)
-                .header(RANGE, "bytes=0-0")
-                .send()
-                .await
-            {
+            let mut get_req = self.client.get(&final_url).header(RANGE, "bytes=0-0");
+            for (hk, hv) in &extra {
+                get_req = get_req.header(hk, hv);
+            }
+            if let Ok(resp) = get_req.send().await {
                 if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
                     supports_range = true;
                     final_url = resp.url().to_string();
@@ -939,13 +1018,12 @@ impl DownloadManager {
                         let html = read_limited_body_utf8(resp, 65_536).await;
                         if let Some(form_url) = extract_google_drive_confirm_form_url(&html) {
                             if form_url != final_url {
-                                if let Ok(resp2) = self
-                                    .client
-                                    .get(&form_url)
-                                    .header(RANGE, "bytes=0-0")
-                                    .send()
-                                    .await
-                                {
+                                let mut form_req =
+                                    self.client.get(&form_url).header(RANGE, "bytes=0-0");
+                                for (hk, hv) in &extra {
+                                    form_req = form_req.header(hk, hv);
+                                }
+                                if let Ok(resp2) = form_req.send().await {
                                     if resp2.status() == reqwest::StatusCode::PARTIAL_CONTENT {
                                         supports_range = true;
                                         final_url = resp2.url().to_string();
@@ -1006,6 +1084,10 @@ impl DownloadManager {
                     }
                 }
             }
+        }
+
+        if !extra_raw.is_empty() && final_url != url.trim() {
+            self.register_url_headers(&final_url, extra_raw).await;
         }
 
         let filename = extract_filename(&final_url, content_disposition.as_deref());
@@ -1089,7 +1171,22 @@ impl DownloadManager {
             sha256: None,
         };
 
+        let inherited_headers = {
+            let h = self.lookup_url_headers(&url).await;
+            if !h.is_empty() {
+                h
+            } else {
+                self.lookup_url_headers(&item.url).await
+            }
+        };
+
         self.db.upsert_download(&item)?;
+        if !inherited_headers.is_empty() {
+            self.download_headers
+                .lock()
+                .await
+                .insert(item.id.clone(), inherited_headers);
+        }
         self.items.write().await.insert(item.id.clone(), item.clone());
         let _ = self.events.send(DownloadEvent::Added { item: item.clone() });
 
@@ -1215,6 +1312,7 @@ impl DownloadManager {
             let _ = tx.send(true);
         }
         self.media_specs.lock().await.remove(id);
+        self.download_headers.lock().await.remove(id);
         let removed = self.items.write().await.remove(id);
         self.db.delete_download(id)?;
 
@@ -1262,10 +1360,22 @@ impl DownloadManager {
         }
 
         let file = Arc::new(file);
+        let extra_raw = self
+            .download_headers
+            .lock()
+            .await
+            .get(&id)
+            .cloned()
+            .unwrap_or_default();
+        let extra_headers = to_reqwest_headers(&extra_raw);
 
         // Single-stream fallback when total_size is unknown or chunks are empty
         if item.chunks.is_empty() {
-            let send_fut = tokio::time::timeout(CHUNK_SEND_TIMEOUT, self.client.get(&item.url).send());
+            let mut req = self.client.get(&item.url);
+            for (hk, hv) in &extra_headers {
+                req = req.header(hk, hv);
+            }
+            let send_fut = tokio::time::timeout(CHUNK_SEND_TIMEOUT, req.send());
             let resp = tokio::select! {
                 _ = cancel_rx.changed() => {
                     if *cancel_rx.borrow() {
@@ -1283,12 +1393,8 @@ impl DownloadManager {
                 && is_html_content_type(resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()))
             {
                 let html = read_limited_body_utf8(resp, 8192).await;
-                let title =
-                    extract_html_title(&html).unwrap_or_else(|| "HTML response".to_string());
-                return Err(NonRetryableDownloadError(format!(
-                    "Server returned an HTML page instead of the file ({title})"
-                ))
-                .into());
+                let title = extract_html_title(&html);
+                return Err(NonRetryableDownloadError(format_html_interstitial_error(title)).into());
             }
 
             let mut stream = resp.bytes_stream();
@@ -1352,7 +1458,7 @@ impl DownloadManager {
 
         let targets = vec![StreamTarget {
             url: item.url.clone(),
-            headers: vec![],
+            headers: extra_headers,
             file,
             logical_offset: 0,
             subrange_bytes: None,
@@ -1553,11 +1659,10 @@ impl DownloadManager {
                                         )
                                     {
                                         let html = read_limited_body_utf8(resp, 8192).await;
-                                        let title = extract_html_title(&html)
-                                            .unwrap_or_else(|| "HTML response".to_string());
-                                        return Err(NonRetryableDownloadError(format!(
-                                            "Server returned an HTML page instead of the file ({title})"
-                                        ))
+                                        let title = extract_html_title(&html);
+                                        return Err(NonRetryableDownloadError(
+                                            format_html_interstitial_error(title),
+                                        )
                                         .into());
                                     }
 
@@ -1893,6 +1998,7 @@ impl DownloadManager {
             .ok()
             .flatten();
 
+        self.download_headers.lock().await.remove(id);
         let mut map = self.items.write().await;
         if let Some(it) = map.get_mut(id) {
             it.filename = final_name;
@@ -3281,6 +3387,205 @@ mod tests {
         assert!(
             msg.contains("Google Drive - Quota exceeded"),
             "Expected HTML title in error message, got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_authenticated_cookie_and_referer_headers_forwarded_on_probe_and_download() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let size = 1024 * 1024usize; // 1 MiB
+        let payload: Vec<u8> = (0..size).map(|i| ((i * 29 + 3) % 251) as u8).collect();
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+        let data_arc = Arc::new(payload.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_handle = tokio::spawn(async move {
+            let quota_html = "<!DOCTYPE html><html><head><title>Google Drive - Quota exceeded</title></head><body>Limit</body></html>";
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = Arc::clone(&data_arc);
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = socket.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    loop {
+                        let mut req_line = String::new();
+                        match reader.read_line(&mut req_line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                        if req_line.trim().is_empty() {
+                            continue;
+                        }
+                        let is_head = req_line.starts_with("HEAD ");
+                        let mut range_header: Option<String> = None;
+                        let mut cookie_header: Option<String> = None;
+                        let mut referer_header: Option<String> = None;
+                        loop {
+                            let mut line = String::new();
+                            match reader.read_line(&mut line).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(_) => {
+                                    if line == "\r\n" || line == "\n" {
+                                        break;
+                                    }
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        let kl = k.trim().to_ascii_lowercase();
+                                        let vv = v.trim().to_string();
+                                        if kl == "range" {
+                                            range_header = Some(vv);
+                                        } else if kl == "cookie" {
+                                            cookie_header = Some(vv);
+                                        } else if kl == "referer" {
+                                            referer_header = Some(vv);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        let auth_ok = cookie_header.as_deref() == Some("session=secret123")
+                            && referer_header.as_deref() == Some("https://drive.google.com/");
+                        if !auth_ok {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
+                                quota_html.len(),
+                                if is_head { "" } else { quota_html }
+                            );
+                            if write_half.write_all(resp.as_bytes()).await.is_err() {
+                                break;
+                            }
+                            let _ = write_half.flush().await;
+                            continue;
+                        }
+
+                        let total = data.len() as u64;
+                        let parsed_range = range_header.and_then(|val| {
+                            let spec = val.strip_prefix("bytes=")?;
+                            let (s_str, e_str) = spec.split_once('-')?;
+                            let s = s_str.parse::<u64>().ok()?;
+                            let e = e_str.parse::<u64>().ok()?.min(total - 1);
+                            (s <= e && s < total).then_some((s, e))
+                        });
+
+                        let (status, start, end) = match parsed_range {
+                            Some((s, e)) => ("206 Partial Content", s, e),
+                            None => ("200 OK", 0, total - 1),
+                        };
+                        let len = end - start + 1;
+                        let mut resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Length: {len}\r\n"
+                        );
+                        if parsed_range.is_some() {
+                            resp.push_str(&format!("Content-Range: bytes {start}-{end}/{total}\r\n"));
+                        }
+                        resp.push_str("\r\n");
+                        if write_half.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        if !is_head {
+                            if write_half
+                                .write_all(&data[start as usize..=end as usize])
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        let _ = write_half.flush().await;
+                    }
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let save_dir = dir.path().join("downloads");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        let manager = DownloadManager::new(&dir.path().join("auth.db")).unwrap();
+        let url = format!("http://127.0.0.1:{port}/protected.img");
+
+        // Without headers, download must fail with Quota exceeded + hint
+        let unauth_item = manager
+            .add_download(
+                url.clone(),
+                Some(save_dir.to_string_lossy().to_string()),
+                None,
+                Some(4),
+                true,
+            )
+            .await
+            .unwrap();
+        let mut rx = manager.subscribe();
+        let unauth_done = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let items = manager.list_downloads().await;
+                if let Some(current) = items.into_iter().find(|i| i.id == unauth_item.id) {
+                    if matches!(current.status, DownloadStatus::Completed | DownloadStatus::Error) {
+                        return current;
+                    }
+                }
+                let _ = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(unauth_done.status, DownloadStatus::Error);
+        assert!(
+            unauth_done
+                .error_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("reloading the OpenIDM browser extension"),
+            "got: {:?}",
+            unauth_done.error_message
+        );
+
+        // With Cookie + Referer registered in RAM, multi-thread download succeeds and scrubs headers afterward
+        manager
+            .register_url_headers(
+                &url,
+                vec![
+                    ("Cookie".to_string(), "session=secret123".to_string()),
+                    ("Referer".to_string(), "https://drive.google.com/".to_string()),
+                ],
+            )
+            .await;
+
+        let item = manager
+            .add_download(
+                url,
+                Some(save_dir.to_string_lossy().to_string()),
+                None,
+                Some(4),
+                true,
+            )
+            .await
+            .unwrap();
+
+        let final_item = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let items = manager.list_downloads().await;
+                if let Some(current) = items.into_iter().find(|i| i.id == item.id) {
+                    if matches!(current.status, DownloadStatus::Completed | DownloadStatus::Error) {
+                        return current;
+                    }
+                }
+                let _ = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        server_handle.abort();
+        assert_eq!(final_item.status, DownloadStatus::Completed, "err={:?}", final_item.error_message);
+        assert_eq!(final_item.sha256.as_deref(), Some(expected_sha.as_str()));
+        assert!(
+            manager.download_headers.lock().await.is_empty(),
+            "Session headers should be scrubbed from RAM after completion"
         );
     }
 
