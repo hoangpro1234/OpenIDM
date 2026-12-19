@@ -2,6 +2,16 @@
 
 Tất cả các thay đổi quan trọng của **OpenIDM** được ghi nhận tại đây theo từng phiên bản.
 
+## [v0.1.4] - 2026-12-19
+
+### Sửa lỗi / Fixed
+- **Lỗi tải file dung lượng lớn từ Google Drive (chỉ tải về ~2 KB trang HTML rồi báo Completed):** Sửa lỗi `probe_url` lưu nhầm `Content-Length: 0` từ phản hồi `HEAD` của Google Drive `UploadServer`, khiến nó bỏ qua dung lượng thật trong header `Content-Range` của phản hồi `206 Partial Content` và rơi về chế độ tải 1 luồng không có `Range`.
+- **Chặn lưu nhầm trang lỗi HTML (Quota exceeded / Login page):** Khi server trả về `HTTP 200 OK` với `Content-Type: text/html` cho một file không phải `.html`, OpenIDM nay báo lỗi rõ ràng kèm tiêu đề trang (ví dụ *Google Drive - Quota exceeded*) thay vì lưu file HTML và đánh dấu hoàn tất.
+
+### Tính năng mới & Cải tiến / Added & Improved
+- **Tự động chuẩn hóa & xác nhận link Google Drive:** Tự động chuyển đổi các link `drive.google.com/file/d/...`, `/open?id=...`, `/uc?id=...` sang `drive.usercontent.google.com/download?...&export=download&confirm=t`, giữ nguyên `resourcekey`/`authuser`, và tự đọc `<form id="download-form">` nếu gặp trang cảnh báo dung lượng lớn (*Virus scan warning*).
+- **Luôn ưu tiên header chuẩn từ phản hồi `206`:** Luôn cập nhật lại `total_size` (`> 0`), `Content-Disposition` và `Content-Type` từ `GET Range: bytes=0-0` khi `HEAD` trả về `0`, thiếu `Accept-Ranges` hoặc `text/html`.
+
 ## [v0.1.3] - 2026-12-19
 
 ### Sửa lỗi / Fixed
