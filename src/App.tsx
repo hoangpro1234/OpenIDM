@@ -52,7 +52,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   max_concurrent_downloads: 3,
   speed_limit_kbps: 0,
   theme: "classic",
-  clipboard_monitor: true,
+  clipboard_monitor: false,
   launch_on_startup: false,
   minimize_to_tray_on_close: true,
   auto_check_updates: true,
@@ -79,13 +79,14 @@ export function App() {
   const [showAboutModal, setShowAboutModal] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
-  const [appVersion, setAppVersion] = useState("0.1.5");
+  const [appVersion, setAppVersion] = useState("0.1.6");
+  const [extensionOutdated, setExtensionOutdated] = useState(false);
 
   async function refreshAll(): Promise<AppSettings> {
     const [list, cfg, ver] = await Promise.all([
       invoke<DownloadItem[]>("list_downloads"),
       invoke<AppSettings>("get_settings"),
-      invoke<string>("get_app_version").catch(() => "0.1.5"),
+      invoke<string>("get_app_version").catch(() => "0.1.6"),
     ]);
     setDownloads(list);
     setSettings(cfg);
@@ -159,10 +160,20 @@ export function App() {
       handleCheckUpdates(false);
     });
 
+    const unlistenExtOutdatedPromise = listen("extension-outdated", () => {
+      setExtensionOutdated(true);
+    });
+
+    const unlistenExtOkPromise = listen("extension-ok", () => {
+      setExtensionOutdated(false);
+    });
+
     return () => {
       unlistenPromise.then((unlisten) => unlisten());
       unlistenCapturePromise.then((unlisten) => unlisten());
       unlistenUpdatePromise.then((unlisten) => unlisten());
+      unlistenExtOutdatedPromise.then((unlisten) => unlisten());
+      unlistenExtOkPromise.then((unlisten) => unlisten());
     };
   }, []);
 
@@ -465,6 +476,50 @@ export function App() {
           />
         </div>
       </div>
+
+      {/* Outdated Browser Extension Warning Bar */}
+      {extensionOutdated && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            padding: "6px 12px",
+            background: "#fef3c7",
+            color: "#92400e",
+            borderBottom: "1px solid #f59e0b",
+            fontSize: 12.5,
+          }}
+        >
+          <span>
+            Browser Extension đang chạy bản cũ (chưa gửi được Cookie cho Gmail / Google Drive /
+            ChatGPT). Hãy mở <strong>edge://extensions</strong> hoặc{" "}
+            <strong>chrome://extensions</strong> và bấm <strong>Reload (↻)</strong> thẻ{" "}
+            <strong>OpenIDM Integration Module</strong>.
+          </span>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <button
+              className="btn"
+              style={{ padding: "3px 10px", fontSize: 12, whiteSpace: "nowrap" }}
+              onClick={() => {
+                setShowExtModal(true);
+                handlePrepareExtension("none");
+              }}
+            >
+              Extension Setup
+            </button>
+            <button
+              className="menu-btn"
+              style={{ color: "inherit" }}
+              onClick={() => setExtensionOutdated(false)}
+              title="Dismiss"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Update Notification Bar */}
       {updateInfo?.has_update && !dismissedUpdate && (

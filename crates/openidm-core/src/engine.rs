@@ -761,12 +761,62 @@ fn parse_content_range_total(header_val: &str) -> Option<u64> {
     header_val.split('/').nth(1)?.trim().parse::<u64>().ok()
 }
 
+fn sanitize_cookie_header(raw: &str) -> String {
+    raw.split(';')
+        .filter_map(|part| {
+            let trimmed = part.trim();
+            if trimmed.is_empty() || !trimmed.contains('=') {
+                return None;
+            }
+            if trimmed.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+                Some(trimmed)
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn count_cookie_pairs(headers: &[(String, String)]) -> usize {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+        .map(|(_, v)| {
+            v.split(';')
+                .map(str::trim)
+                .filter(|p| !p.is_empty() && p.contains('='))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+pub fn append_debug_log(msg: &str) {
+    use std::io::Write;
+    let Some(base) = dirs::data_local_dir() else {
+        return;
+    };
+    let dir = base.join("OpenIDM");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("debug.log");
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "[{}] {}", Utc::now().to_rfc3339(), msg);
+    }
+}
+
+fn url_host_for_log(url_str: &str) -> String {
+    Url::parse(url_str)
+        .ok()
+        .and_then(|u| u.host_str().map(|s| s.to_string()))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
 fn sanitize_extra_headers(headers: Vec<(String, String)>) -> Vec<(String, String)> {
     headers
         .into_iter()
         .filter_map(|(k, v)| {
             let key = k.trim().to_ascii_lowercase();
-            let val = v.trim().to_string();
+            let mut val = v.trim().to_string();
             if key.is_empty() || val.is_empty() {
                 return None;
             }
@@ -775,6 +825,12 @@ fn sanitize_extra_headers(headers: Vec<(String, String)>) -> Vec<(String, String
                 "host" | "range" | "content-length" | "accept-encoding" | "connection"
             ) {
                 return None;
+            }
+            if key == "cookie" {
+                val = sanitize_cookie_header(&val);
+                if val.is_empty() {
+                    return None;
+                }
             }
             Some((key, val))
         })
@@ -792,14 +848,24 @@ fn to_reqwest_headers(headers: &[(String, String)]) -> Vec<(HeaderName, HeaderVa
         .collect()
 }
 
-fn format_html_interstitial_error(title: Option<String>) -> String {
+fn format_html_interstitial_error(title: Option<String>, cookie_count: usize) -> String {
     let label = title.unwrap_or_else(|| "HTML response".to_string());
     if label.to_ascii_lowercase().contains("quota exceeded") {
+        if cookie_count == 0 {
+            format!(
+                "Server returned an HTML page instead of the file ({label}; cookies sent: 0) — Browser cookies were not received. Reload OpenIDM Integration Module in chrome://extensions or edge://extensions, or make a copy in your Google Drive."
+            )
+        } else {
+            format!(
+                "Server returned an HTML page instead of the file ({label}; cookies sent: {cookie_count}) — Google Drive rejected the download even with browser cookies (global 24h file quota reached; make a copy in your Google Drive to download)."
+            )
+        }
+    } else if cookie_count == 0 {
         format!(
-            "Server returned an HTML page instead of the file ({label}) — Try reloading the OpenIDM browser extension so your signed-in session cookies are forwarded, or make a copy of the file in your Google Drive."
+            "Server returned an HTML/login page instead of the file ({label}; cookies sent: 0) — Reload 'OpenIDM Integration Module' (↻) in edge://extensions or chrome://extensions so OpenIDM receives your browser session cookies."
         )
     } else {
-        format!("Server returned an HTML page instead of the file ({label})")
+        format!("Server returned an HTML page instead of the file ({label}; cookies sent: {cookie_count})")
     }
 }
 
@@ -874,6 +940,15 @@ impl DownloadManager {
 
     pub async fn register_url_headers(&self, url: &str, headers: Vec<(String, String)>) {
         let cleaned = sanitize_extra_headers(headers);
+        let cookie_count = count_cookie_pairs(&cleaned);
+        let has_referer = cleaned.iter().any(|(k, _)| k == "referer");
+        append_debug_log(&format!(
+            "[headers] register host={} cookie_pairs={} has_referer={} kept_headers={}",
+            url_host_for_log(url),
+            cookie_count,
+            has_referer,
+            cleaned.len()
+        ));
         if cleaned.is_empty() {
             return;
         }
@@ -939,7 +1014,7 @@ impl DownloadManager {
         }
         if let Ok(resp) = head_req.send().await {
             if resp.status().is_success() {
-                final_url = resp.url().to_string();
+                let head_final_url = resp.url().to_string();
                 let headers = resp.headers();
                 total_size = headers
                     .get(CONTENT_LENGTH)
@@ -961,6 +1036,8 @@ impl DownloadManager {
                     .map(|s| s.to_string());
                 if is_html_content_type(content_type.as_deref()) {
                     total_size = None;
+                } else {
+                    final_url = head_final_url;
                 }
             }
         }
@@ -1368,6 +1445,7 @@ impl DownloadManager {
             .cloned()
             .unwrap_or_default();
         let extra_headers = to_reqwest_headers(&extra_raw);
+        let cookie_count = count_cookie_pairs(&extra_raw);
 
         // Single-stream fallback when total_size is unknown or chunks are empty
         if item.chunks.is_empty() {
@@ -1392,9 +1470,20 @@ impl DownloadManager {
             if !is_html_filename(&item.filename)
                 && is_html_content_type(resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()))
             {
+                let status_code = resp.status().as_u16();
                 let html = read_limited_body_utf8(resp, 8192).await;
                 let title = extract_html_title(&html);
-                return Err(NonRetryableDownloadError(format_html_interstitial_error(title)).into());
+                append_debug_log(&format!(
+                    "[download] html interstitial host={} status={} cookies_sent={} title={}",
+                    url_host_for_log(&item.url),
+                    status_code,
+                    cookie_count,
+                    title.as_deref().unwrap_or("none")
+                ));
+                return Err(
+                    NonRetryableDownloadError(format_html_interstitial_error(title, cookie_count))
+                        .into(),
+                );
             }
 
             let mut stream = resp.bytes_stream();
@@ -1495,6 +1584,7 @@ impl DownloadManager {
                 worker_count,
                 item.supports_range,
                 !is_html_filename(&item.filename),
+                cookie_count,
                 item.total_size,
                 &mut cancel_rx,
                 true,
@@ -1518,6 +1608,7 @@ impl DownloadManager {
         worker_count: usize,
         allow_splitting: bool,
         reject_html: bool,
+        cookie_count: usize,
         total_size: Option<u64>,
         cancel_rx: &mut watch::Receiver<bool>,
         save_chunks_on_cancel: bool,
@@ -1658,10 +1749,18 @@ impl DownloadManager {
                                                 .and_then(|v| v.to_str().ok()),
                                         )
                                     {
+                                        let status_code = resp.status().as_u16();
                                         let html = read_limited_body_utf8(resp, 8192).await;
                                         let title = extract_html_title(&html);
+                                        append_debug_log(&format!(
+                                            "[download] html interstitial host={} status={} cookies_sent={} title={}",
+                                            url_host_for_log(&target.url),
+                                            status_code,
+                                            cookie_count,
+                                            title.as_deref().unwrap_or("none")
+                                        ));
                                         return Err(NonRetryableDownloadError(
-                                            format_html_interstitial_error(title),
+                                            format_html_interstitial_error(title, cookie_count),
                                         )
                                         .into());
                                     }
@@ -2355,6 +2454,7 @@ impl DownloadManager {
                 actual_workers,
                 true,
                 true,
+                0,
                 Some(total_bytes),
                 cancel_rx,
                 false,
@@ -3539,7 +3639,16 @@ mod tests {
                 .error_message
                 .as_deref()
                 .unwrap_or("")
-                .contains("reloading the OpenIDM browser extension"),
+                .contains("cookies sent: 0"),
+            "got: {:?}",
+            unauth_done.error_message
+        );
+        assert!(
+            unauth_done
+                .error_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("Reload OpenIDM Integration Module"),
             "got: {:?}",
             unauth_done.error_message
         );
@@ -3587,6 +3696,25 @@ mod tests {
             manager.download_headers.lock().await.is_empty(),
             "Session headers should be scrubbed from RAM after completion"
         );
+    }
+
+    #[test]
+    fn test_sanitize_cookie_header_drops_only_non_ascii_pairs() {
+        let raw = "SID=abc123; BAD=tiếng_việt; HSID=xyz\x07bad; APISID=ok_456";
+        let sanitized = sanitize_cookie_header(raw);
+        assert_eq!(sanitized, "SID=abc123; APISID=ok_456");
+
+        let headers = sanitize_extra_headers(vec![("Cookie".to_string(), raw.to_string())]);
+        assert_eq!(count_cookie_pairs(&headers), 2);
+
+        let req_headers = to_reqwest_headers(&headers);
+        assert_eq!(req_headers.len(), 1);
+        assert_eq!(req_headers[0].0.as_str(), "cookie");
+        assert_eq!(req_headers[0].1.to_str().unwrap(), "SID=abc123; APISID=ok_456");
+
+        let msg = format_html_interstitial_error(None, 0);
+        assert!(msg.contains("cookies sent: 0"));
+        assert!(msg.contains("Reload 'OpenIDM Integration Module'"));
     }
 
     #[tokio::test]

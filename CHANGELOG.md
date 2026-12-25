@@ -2,6 +2,17 @@
 
 Tất cả các thay đổi quan trọng của **OpenIDM** được ghi nhận tại đây theo từng phiên bản.
 
+## [v0.1.6] - 2026-12-25
+
+### Sửa lỗi / Fixed
+- **Tự bật cửa sổ *Add Download* mỗi khi copy link:** Đổi mặc định `clipboard_monitor` sang `false` và cập nhật nhãn rõ ràng trong **Options**, giúp việc copy link thông thường không còn tự bật popup ngoài ý muốn (khi bấm **Add URL** app vẫn tự điền sẵn link từ clipboard).
+- **Lỗi `accounts.google.com` / `cookies sent: 0` trên Gmail, Google Drive & ChatGPT:** Lọc riêng từng cặp cookie không hợp lệ (`sanitize_cookie_header`) thay vì bỏ cả header `Cookie`, thu thập thêm Partitioned Cookies (`partitionKey: {}`) trong extension, và không ghi đè `final_url` khi `HEAD` redirect sang trang đăng nhập `text/html`.
+- **Trình duyệt bắn lại các lượt tải lịch sử cũ khi khởi động:** Extension chỉ bắt các lượt tải đang diễn ra (`item.state === "in_progress"`) trong vòng 15 giây gần nhất.
+
+### Tính năng mới & Cải tiến / Added & Improved
+- **Cảnh báo phiên bản Extension cũ & trang HTML/đăng nhập:** Extension gửi kèm `extensionVersion` và `hasCookiesPermission` để app tự hiện thanh cảnh báo khi trình duyệt còn chạy cache extension cũ, đồng thời báo rõ trong popup *Add Download* khi server trả về trang HTML/đăng nhập.
+- **Log chẩn đoán an toàn tại `debug.log`:** Ghi nhận `host`, `cookie_pairs`, `has_referer`, `status` và `title` (không bao giờ lưu giá trị cookie hay mật khẩu) để chẩn đoán nhanh lỗi xác thực.
+
 ## [v0.1.5] - 2026-12-19
 
 ### Sửa lỗi / Fixed

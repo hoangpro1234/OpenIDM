@@ -34,6 +34,15 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 });
 
 chrome.downloads.onCreated.addListener(async (item) => {
+  if (item.state && item.state !== "in_progress") {
+    return;
+  }
+  if (item.startTime) {
+    const startedMs = Date.parse(item.startTime);
+    if (!Number.isNaN(startedMs) && Date.now() - startedMs > 15000) {
+      return;
+    }
+  }
   const targetUrl = item.finalUrl || item.url;
   if (!targetUrl || targetUrl.startsWith("blob:") || targetUrl.startsWith("data:")) {
     return;
@@ -63,17 +72,62 @@ async function getCookieHeader(url, incognito = false) {
       const incStore = stores.find((s) => s.id !== "0");
       if (incStore) storeId = incStore.id;
     }
-    const query = storeId ? { url, storeId } : { url };
-    const cookies = await chrome.cookies.getAll(query);
-    if (!cookies || cookies.length === 0) return null;
-    return cookies.map((c) => `${c.name}=${c.value}`).join("; ");
+
+    const baseQuery = storeId ? { url, storeId } : { url };
+    const collected = [];
+    const seen = new Set();
+    const pushAll = (list) => {
+      if (!Array.isArray(list)) return;
+      for (const c of list) {
+        if (!c || typeof c.name !== "string") continue;
+        const key = `${c.name}\0${c.domain || ""}\0${c.path || ""}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        collected.push(c);
+      }
+    };
+
+    pushAll(await chrome.cookies.getAll(baseQuery));
+    try {
+      pushAll(await chrome.cookies.getAll({ ...baseQuery, partitionKey: {} }));
+    } catch (_) {
+      // Ignore on browsers that do not support partitionKey
+    }
+
+    const pairs = [];
+    for (const c of collected) {
+      const name = c.name;
+      const value = typeof c.value === "string" ? c.value : "";
+      if (
+        name.length > 0 &&
+        /^[\x21-\x7E]+$/.test(name) &&
+        !/[=;]/.test(name) &&
+        /^[\x20-\x7E]*$/.test(value) &&
+        !value.includes(";")
+      ) {
+        pairs.push(`${name}=${value}`);
+      }
+    }
+    return pairs.length > 0 ? pairs.join("; ") : null;
   } catch (_) {
     return null;
   }
 }
 
 async function sendToOpenIDM(url, filename, referrer, cookie = null, userAgent = null) {
-  const payload = { action: "download", url, filename, referrer, cookie, userAgent };
+  const extensionVersion =
+    chrome.runtime && chrome.runtime.getManifest ? chrome.runtime.getManifest().version : null;
+  const hasCookiesPermission = Boolean(chrome.cookies && chrome.cookies.getAll);
+  const payload = {
+    action: "download",
+    url,
+    filename,
+    referrer,
+    cookie,
+    userAgent,
+    extensionVersion,
+    hasCookiesPermission
+  };
   try {
     const res = await fetch(LOCAL_HTTP_URL, {
       method: "POST",

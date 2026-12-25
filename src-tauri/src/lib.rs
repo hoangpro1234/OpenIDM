@@ -32,6 +32,10 @@ struct IpcDownloadRequest {
     cookie: Option<String>,
     #[serde(rename = "userAgent", alias = "user_agent")]
     user_agent: Option<String>,
+    #[serde(rename = "extensionVersion", alias = "extension_version")]
+    extension_version: Option<String>,
+    #[serde(rename = "hasCookiesPermission", alias = "has_cookies_permission")]
+    has_cookies_permission: Option<bool>,
 }
 
 const MAX_LOCAL_HTTP_HEAD_BYTES: usize = 16 * 1024;
@@ -721,6 +725,42 @@ pub fn run() {
                                         } else if req.action.as_deref() != Some("prefetch") {
                                             if let Some(url) = req.url.clone() {
                                                 let headers = extract_ipc_headers(&req);
+                                                let cookie_pairs = headers
+                                                    .iter()
+                                                    .find(|(k, _)| k == "cookie")
+                                                    .map(|(_, v)| {
+                                                        v.split(';')
+                                                            .map(str::trim)
+                                                            .filter(|p| {
+                                                                !p.is_empty() && p.contains('=')
+                                                            })
+                                                            .count()
+                                                    })
+                                                    .unwrap_or(0);
+                                                let referer_present =
+                                                    headers.iter().any(|(k, _)| k == "referer");
+                                                let has_ua =
+                                                    headers.iter().any(|(k, _)| k == "user-agent");
+                                                let ext_ver = req
+                                                    .extension_version
+                                                    .as_deref()
+                                                    .unwrap_or("old");
+                                                let host = url
+                                                    .split("://")
+                                                    .nth(1)
+                                                    .and_then(|s| s.split(['/', '?', '#']).next())
+                                                    .unwrap_or("unknown");
+                                                openidm_core::engine::append_debug_log(&format!(
+                                                    "[ipc-http] captured host={host} ext_ver={ext_ver} cookie_present={} cookie_pairs={cookie_pairs} referer_present={referer_present} has_ua={has_ua}",
+                                                    cookie_pairs > 0
+                                                ));
+                                                if req.extension_version.is_none()
+                                                    || req.has_cookies_permission != Some(true)
+                                                {
+                                                    let _ = h.emit("extension-outdated", ext_ver);
+                                                } else {
+                                                    let _ = h.emit("extension-ok", ());
+                                                }
                                                 if !headers.is_empty() {
                                                     mgr.register_url_headers(&url, headers).await;
                                                 }
@@ -883,6 +923,8 @@ mod tests {
             referrer: Some("  https://drive.google.com/  ".to_string()),
             cookie: Some("SID=abc; HSID=def".to_string()),
             user_agent: Some("  Mozilla/5.0 Chrome/134.0  ".to_string()),
+            extension_version: Some("0.1.5".to_string()),
+            has_cookies_permission: Some(true),
         };
         let headers = extract_ipc_headers(&req);
         assert_eq!(

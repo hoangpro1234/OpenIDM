@@ -150,7 +150,7 @@ impl Default for AppSettings {
             max_concurrent_downloads: 3,
             speed_limit_kbps: 0,
             theme: "classic".to_string(),
-            clipboard_monitor: true,
+            clipboard_monitor: false,
             launch_on_startup: false,
             minimize_to_tray_on_close: true,
             auto_check_updates: true,

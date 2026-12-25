@@ -232,6 +232,27 @@ export function AddDownloadModal({ settings, initialUrl = "", onClose, onAdded }
             </div>
           )}
 
+          {probe &&
+            probe.content_type &&
+            probe.content_type.toLowerCase().includes("text/html") &&
+            !probe.filename.toLowerCase().endsWith(".html") &&
+            !probe.filename.toLowerCase().endsWith(".htm") && (
+              <div
+                style={{
+                  fontSize: 12,
+                  padding: "6px 10px",
+                  background: "#fef3c7",
+                  color: "#92400e",
+                  border: "1px solid #f59e0b",
+                  borderRadius: 4,
+                }}
+              >
+                Warning: Server returned a web/login page (HTML) instead of a direct file. If
+                downloading from Gmail, Google Drive, or ChatGPT, reload the OpenIDM browser
+                extension (↻) so your login cookies are sent.
+              </div>
+            )}
+
           {isMedia && (
             <div className="form-row">
               <label>

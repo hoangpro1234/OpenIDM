@@ -134,7 +134,7 @@ export function OptionsModal({ settings, onClose, onSave }: Props) {
               checked={form.clipboard_monitor}
               onChange={(e) => setForm({ ...form, clipboard_monitor: e.target.checked })}
             />
-            Monitor clipboard for downloadable URLs
+            Auto-open download window when copying a link (Add URL still auto-fills from clipboard)
           </label>
 
           <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, cursor: "pointer" }}>
