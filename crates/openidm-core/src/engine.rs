@@ -33,6 +33,7 @@ const CHUNK_READ_TIMEOUT: Duration = Duration::from_secs(12);
 const WRITE_FLUSH_INTERVAL: Duration = Duration::from_millis(300);
 const MAX_SEGMENT_RETRIES: u32 = 8;
 const URL_HEADER_TTL: Duration = Duration::from_secs(15 * 60);
+const PROBE_CACHE_TTL: Duration = Duration::from_secs(30);
 
 pub fn build_chunks(total_size: u64, requested_threads: usize) -> Vec<ChunkState> {
     if total_size == 0 {
@@ -876,6 +877,7 @@ pub struct DownloadManager {
     media_specs: Arc<Mutex<HashMap<String, (String, bool)>>>,
     url_headers: Arc<Mutex<HashMap<String, (Instant, Vec<(String, String)>)>>>,
     download_headers: Arc<Mutex<HashMap<String, Vec<(String, String)>>>>,
+    probe_cache: Arc<Mutex<HashMap<String, (Instant, UrlProbeResult)>>>,
     settings: Arc<RwLock<AppSettings>>,
     speed_limit_kbps: Arc<AtomicU64>,
     events: broadcast::Sender<DownloadEvent>,
@@ -930,6 +932,7 @@ impl DownloadManager {
             media_specs: Arc::new(Mutex::new(HashMap::new())),
             url_headers: Arc::new(Mutex::new(HashMap::new())),
             download_headers: Arc::new(Mutex::new(HashMap::new())),
+            probe_cache: Arc::new(Mutex::new(HashMap::new())),
             settings: Arc::new(RwLock::new(settings)),
             speed_limit_kbps: Arc::new(AtomicU64::new(initial_speed_limit)),
             events,
@@ -999,7 +1002,16 @@ impl DownloadManager {
     }
 
     pub async fn probe_url(&self, url: &str) -> Result<UrlProbeResult> {
+        let raw_key = url.trim().to_string();
         let normalized = normalize_google_drive_url(url);
+        {
+            let now = Instant::now();
+            let mut cache = self.probe_cache.lock().await;
+            cache.retain(|_, (ts, _)| now.duration_since(*ts) <= PROBE_CACHE_TTL);
+            if let Some((_, cached)) = cache.get(&raw_key).or_else(|| cache.get(&normalized)) {
+                return Ok(cached.clone());
+            }
+        }
         let extra_raw = self.lookup_url_headers(url).await;
         let extra = to_reqwest_headers(&extra_raw);
         let mut total_size: Option<u64> = None;
@@ -1072,7 +1084,7 @@ impl DownloadManager {
                         content_type = Some(ct.to_string());
                     }
                 } else if resp.status().is_success() {
-                    final_url = resp.url().to_string();
+                    let resp_final_url = resp.url().to_string();
                     let resp_ct = resp
                         .headers()
                         .get(CONTENT_TYPE)
@@ -1090,11 +1102,12 @@ impl DownloadManager {
                         .and_then(|s| s.parse::<u64>().ok())
                         .filter(|&sz| sz > 0);
 
-                    if is_html_content_type(resp_ct.as_deref()) && is_google_drive_host(&final_url)
-                    {
+                    if !is_html_content_type(resp_ct.as_deref()) {
+                        final_url = resp_final_url;
+                    } else if is_google_drive_host(&resp_final_url) {
                         let html = read_limited_body_utf8(resp, 65_536).await;
                         if let Some(form_url) = extract_google_drive_confirm_form_url(&html) {
-                            if form_url != final_url {
+                            if form_url != resp_final_url {
                                 let mut form_req =
                                     self.client.get(&form_url).header(RANGE, "bytes=0-0");
                                 for (hk, hv) in &extra {
@@ -1170,14 +1183,22 @@ impl DownloadManager {
         let filename = extract_filename(&final_url, content_disposition.as_deref());
         let category = Category::from_filename(&filename);
 
-        Ok(UrlProbeResult {
+        let result = UrlProbeResult {
             url: final_url,
             filename,
             total_size,
             supports_range,
             content_type,
             category,
-        })
+        };
+        if !is_html_content_type(result.content_type.as_deref()) {
+            let now = Instant::now();
+            let mut cache = self.probe_cache.lock().await;
+            cache.retain(|_, (ts, _)| now.duration_since(*ts) <= PROBE_CACHE_TTL);
+            cache.insert(raw_key, (now, result.clone()));
+            cache.insert(normalized, (now, result.clone()));
+        }
+        Ok(result)
     }
 
     pub async fn add_download(
@@ -3924,5 +3945,166 @@ mod tests {
         assert!(meta.len() > 50 * 1024 * 1024, "Expected >50MB, got {}", meta.len());
         let avg_mb_s = (meta.len() as f64 / (1024.0 * 1024.0)) / elapsed;
         println!("Average speed: {:.2} MB/s ({} bytes in {:.2}s)", avg_mb_s, meta.len(), elapsed);
+    }
+
+    #[tokio::test]
+    async fn test_probe_url_does_not_overwrite_final_url_with_html_redirect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.contains("/d/14032/token/font.zip") {
+                        let resp = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/fonts/14032/font.html\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else {
+                        let body = "<html><head><title>Font Page</title></head><body>HTML</body></html>";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let temp_dir = std::env::temp_dir().join(format!("openidm-html-redir-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let manager = DownloadManager::new(&temp_dir.join("test.db")).unwrap();
+
+        let orig_url = format!("http://127.0.0.1:{port}/d/14032/token/font.zip");
+        let probe = manager.probe_url(&orig_url).await.unwrap();
+        assert_eq!(probe.url, orig_url);
+        assert_eq!(probe.filename, "font.zip");
+        assert!(is_html_content_type(probe.content_type.as_deref()));
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_add_download_reuses_probe_cache_for_one_time_download_url() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let get_count = Arc::new(AtomicUsize::new(0));
+        let get_count_srv = get_count.clone();
+        let payload = b"PK\x03\x04font-zip-payload-1234567890".to_vec();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let get_count_conn = get_count_srv.clone();
+                let payload_conn = payload.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("HEAD ") {
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Disposition: attachment; filename=\".vnhelvetinsh_medium.zip\"\r\nConnection: close\r\n\r\n";
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else if first_line.contains("/d/14032/token/") {
+                        let nth = get_count_conn.fetch_add(1, Ordering::SeqCst);
+                        // Allow the probe GET (0) and the real download GET (1); expire on any extra re-probe
+                        if nth <= 1 {
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Disposition: attachment; filename=\".vnhelvetinsh_medium.zip\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                payload_conn.len()
+                            );
+                            let _ = socket.write_all(header.as_bytes()).await;
+                            let _ = socket.write_all(&payload_conn).await;
+                        } else {
+                            let resp = format!(
+                                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/fonts/14032/font.html\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = socket.write_all(resp.as_bytes()).await;
+                        }
+                    } else {
+                        let body = "<html><title>Expired</title></html>";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let temp_dir = std::env::temp_dir().join(format!("openidm-probe-cache-{}", Uuid::new_v4()));
+        let save_dir = temp_dir.join("save");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        let manager = DownloadManager::new(&temp_dir.join("test.db")).unwrap();
+
+        let dl_url = format!("http://127.0.0.1:{port}/d/14032/token/.vnhelvetinsh_medium.zip");
+        // 1. Modal opens and probes once
+        let probe = manager.probe_url(&dl_url).await.unwrap();
+        assert_eq!(probe.filename, "vnhelvetinsh_medium.zip");
+
+        // 2. User clicks Download -> add_download reuses probe_cache instead of re-probing
+        let item = manager
+            .add_download(
+                dl_url.clone(),
+                Some(save_dir.to_string_lossy().to_string()),
+                Some(probe.filename.clone()),
+                Some(8),
+                true,
+            )
+            .await
+            .unwrap();
+
+        let mut rx = manager.subscribe();
+        let final_item = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let items = manager.list_downloads().await;
+                if let Some(current) = items.into_iter().find(|i| i.id == item.id) {
+                    if current.status == DownloadStatus::Completed
+                        || current.status == DownloadStatus::Error
+                    {
+                        return current;
+                    }
+                }
+                let _ = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await;
+            }
+        })
+        .await
+        .expect("Download timed out");
+
+        assert_eq!(final_item.status, DownloadStatus::Completed);
+        assert_eq!(final_item.url, dl_url);
+        let saved = std::fs::read(save_dir.join("vnhelvetinsh_medium.zip")).unwrap();
+        assert_eq!(saved, b"PK\x03\x04font-zip-payload-1234567890");
+        assert_eq!(get_count.load(Ordering::SeqCst), 2);
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

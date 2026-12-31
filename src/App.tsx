@@ -79,14 +79,14 @@ export function App() {
   const [showAboutModal, setShowAboutModal] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
-  const [appVersion, setAppVersion] = useState("0.1.6");
+  const [appVersion, setAppVersion] = useState("0.1.7");
   const [extensionOutdated, setExtensionOutdated] = useState(false);
 
   async function refreshAll(): Promise<AppSettings> {
     const [list, cfg, ver] = await Promise.all([
       invoke<DownloadItem[]>("list_downloads"),
       invoke<AppSettings>("get_settings"),
-      invoke<string>("get_app_version").catch(() => "0.1.6"),
+      invoke<string>("get_app_version").catch(() => "0.1.7"),
     ]);
     setDownloads(list);
     setSettings(cfg);

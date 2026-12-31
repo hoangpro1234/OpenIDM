@@ -2,6 +2,11 @@
 
 Tất cả các thay đổi quan trọng của **OpenIDM** được ghi nhận tại đây theo từng phiên bản.
 
+## [v0.1.7] - 2026-12-31
+
+### Sửa lỗi / Fixed
+- **Lỗi tải từ các trang dùng link tạm / token một lần (như `font2s.com`):** Trước đó khi bấm *Start Download*, `add_download` gọi `probe_url` lại lần thứ 2 khiến server thu hồi token tạm và redirect về trang `.html`, rồi `probe_url` lại ghi đè `final_url` bằng trang `.html` đó. Nay `probe_url` không bao giờ ghi đè `final_url` khi phản hồi là `text/html`, đồng thời lưu cache kết quả probe hợp lệ trong 30 giây (`probe_cache`) để `add_download` dùng lại ngay mà không gửi thêm request dư thừa.
+
 ## [v0.1.6] - 2026-12-25
 
 ### Sửa lỗi / Fixed
